@@ -26,8 +26,13 @@ Sub-commands
 The bundle is the hand-off artefact: export on a runner that only holds source credentials, review
 and commit the bundle and the plan, apply on a runner that only holds target credentials.
 
-Credentials (environment variables only - never on the command line)
---------------------------------------------------------------------
+Credentials (never on the command line)
+---------------------------------------
+Either environment variables, or a credentials file next to this script named `wiz-credentials.env`
+(KEY=VALUE lines, see wiz-credentials.env.example; another path via --credentials-file or
+WIZ_CREDENTIALS_FILE). A variable already set in the environment wins over the file. The file holds
+plaintext secrets: keep it out of Git (the shipped .gitignore does) and readable only by you.
+
   WIZ_SRC_CLIENT_ID / WIZ_SRC_CLIENT_SECRET     source service account
   WIZ_DST_CLIENT_ID / WIZ_DST_CLIENT_SECRET     target service account
   WIZ_SRC_API_URL / WIZ_DST_API_URL (optional)  https://api.<dc>.app.wiz.io/graphql - derived from the
@@ -70,7 +75,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("ERROR: the 'requests' package is required (pip install requests)\n")
     sys.exit(1)
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 BUNDLE_VERSION = 1
 USER_AGENT = "wiz-framework-migrator/%s" % VERSION
 DEFAULT_AUTH_URL = "https://auth.app.wiz.io/oauth/token"
@@ -1448,11 +1453,68 @@ def result_markdown(result):
 # CLI
 # --------------------------------------------------------------------------- #
 
+CREDENTIALS_FILE = "wiz-credentials.env"
+
+
+def load_credentials_file(path=None):
+    """Load WIZ_* settings from a KEY=VALUE file next to the script. Environment variables win.
+    -> the path that was loaded, or None."""
+    explicit = path or os.environ.get("WIZ_CREDENTIALS_FILE")
+    path = explicit or os.path.join(os.path.dirname(os.path.abspath(__file__)), CREDENTIALS_FILE)
+    if not os.path.isfile(path):
+        if explicit:
+            raise WizAPIError("credentials file not found: %s" % path)
+        return None
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    # Notepad and Windows PowerShell 5.1 write a BOM, and 5.1's `>` redirection writes UTF-16
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = raw.decode("utf-16")
+    else:
+        text = raw.decode("utf-8-sig")
+    loaded = []
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.lower().startswith("export "):
+            line = line[7:].lstrip()
+        if line.startswith("$env:"):
+            line = line[5:]
+        key, sep, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not sep or not re.match(r"^WIZ_[A-Z0-9_]+$", key):
+            raise WizAPIError("%s line %d: expected WIZ_NAME=value" % (path, number))
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if not value or (value.startswith("<") and value.endswith(">")):
+            continue                                    # empty or still the template placeholder
+        if not os.environ.get(key):
+            os.environ[key] = value
+            loaded.append(key)
+    log.info("credentials file %s: loaded %s", path, ", ".join(sorted(loaded)) or "nothing (environment already set)")
+    warn_if_tracked(path)
+    return path
+
+
+def warn_if_tracked(path):
+    """A secrets file committed to Git is the failure this layout invites: say so loudly."""
+    import subprocess
+    try:
+        done = subprocess.run(["git", "ls-files", "--error-unmatch", os.path.basename(path)],
+                              cwd=os.path.dirname(os.path.abspath(path)), capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return
+    if done.returncode == 0:
+        log.warning("%s is TRACKED BY GIT - remove it from the repository (git rm --cached) and rotate both secrets", path)
+
+
 def make_client(side, args):
     p = "WIZ_%s_" % side
     cid, secret = os.environ.get(p + "CLIENT_ID"), os.environ.get(p + "CLIENT_SECRET")
     if not cid or not secret:
-        raise WizAPIError("%sCLIENT_ID / %sCLIENT_SECRET are not set" % (p, p))
+        raise WizAPIError("%sCLIENT_ID / %sCLIENT_SECRET are not set (environment, or %s next to the script)"
+                          % (p, p, CREDENTIALS_FILE))
     return WizClient("source" if side == "SRC" else "target", os.environ.get(p + "AUTH_URL") or DEFAULT_AUTH_URL,
                      os.environ.get(p + "API_URL"), cid, secret, os.environ.get(p + "AUDIENCE") or "wiz-api",
                      pause=float(os.environ.get("WIZ_REQUEST_PAUSE") or 0.15),
@@ -1499,6 +1561,8 @@ def build_parser():
     def common(sp):
         sp.add_argument("-v", "--verbose", action="store_true")
         sp.add_argument("--page-size", type=int, default=500)
+        sp.add_argument("--credentials-file", help="KEY=VALUE file with the WIZ_* settings "
+                        "(default: %s next to this script, if present)" % CREDENTIALS_FILE)
 
     def source_sel(sp):
         g = sp.add_mutually_exclusive_group(required=True)
@@ -1630,6 +1694,7 @@ def main(argv=None):
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     try:
+        load_credentials_file(getattr(args, "credentials_file", None))
         return run(args)
     except WizPermissionError as exc:
         log.error("permission error: %s", exc)
