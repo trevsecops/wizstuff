@@ -1,0 +1,1647 @@
+#!/usr/bin/env python3
+"""
+Wiz Framework Migrator
+======================
+
+Moves a *custom* compliance framework (Security Framework) from one Wiz tenant to another:
+the framework record, its categories and sub-categories, and every Policy mapping
+(Graph Controls, Cloud Configuration Rules, Host Configuration Rules).
+
+Why this is not a plain copy
+----------------------------
+Framework, category and sub-category ids are generated per tenant, and Wiz documents Cloud
+Configuration Rule and Host Configuration Rule ids as tenant-specific. So every mapped Policy is
+re-resolved on the target by a stable key (id -> shortId / externalId -> exact name) and anything
+that does not resolve cleanly is reported instead of guessed.
+
+Sub-commands
+------------
+  list      Frameworks visible to a tenant (custom only unless --all).
+  export    SOURCE tenant -> portable bundle (JSON). Read-only.
+  plan      bundle + TARGET tenant -> plan.json + Markdown summary. Read-only.
+  apply     Execute the plan on the TARGET (create or update), then verify. --dry-run supported.
+  verify    Re-read the TARGET and compare it with the bundle. Read-only.
+  migrate   export -> plan -> apply -> verify in one run (both credential sets present).
+
+The bundle is the hand-off artefact: export on a runner that only holds source credentials, review
+and commit the bundle and the plan, apply on a runner that only holds target credentials.
+
+Credentials (environment variables only - never on the command line)
+--------------------------------------------------------------------
+  WIZ_SRC_CLIENT_ID / WIZ_SRC_CLIENT_SECRET     source service account
+  WIZ_DST_CLIENT_ID / WIZ_DST_CLIENT_SECRET     target service account
+  WIZ_SRC_API_URL / WIZ_DST_API_URL (optional)  https://api.<dc>.app.wiz.io/graphql - derived from the
+                                                token's `dc` claim when not set
+  WIZ_SRC_AUTH_URL / WIZ_DST_AUTH_URL (optional) default https://auth.app.wiz.io/oauth/token
+  WIZ_SRC_AUDIENCE / WIZ_DST_AUDIENCE (optional) wiz-api (default) | beyond-api (legacy tenants)
+  WIZ_REQUEST_PAUSE (optional)                  seconds between read requests (default 0.15; the tenant-wide
+                                                service-account pool is 10 queries/s and 3 mutations/s)
+
+Service-account type: Custom Integration (GraphQL API).
+Scopes, source : read:security_frameworks read:controls read:cloud_configuration_rule
+                 (legacy name read:cloud_configuration) read:host_configuration read:projects
+Scopes, target : the same reads + create:security_frameworks update:security_frameworks.
+                 Only when `plan` reports mapping mode "policy" for a Policy type, add the update
+                 scope for that type (update:controls / update:cloud_configuration_rule /
+                 update:host_configuration).
+
+Exit codes: 0 = done and verified; 2 = finished with unresolved Policies / differences;
+1 = fatal (auth, API, guard rail).
+
+Dependencies: requests
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import logging
+import os
+import random
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+
+try:
+    import requests
+except ImportError:  # pragma: no cover
+    sys.stderr.write("ERROR: the 'requests' package is required (pip install requests)\n")
+    sys.exit(1)
+
+VERSION = "1.0.0"
+BUNDLE_VERSION = 1
+USER_AGENT = "wiz-framework-migrator/%s" % VERSION
+DEFAULT_AUTH_URL = "https://auth.app.wiz.io/oauth/token"
+FIELD_ERR_RE = re.compile(r'Cannot query field "([^"]+)" on type "([^"]+)"')
+MAX_CATEGORIES = 200          # published custom-framework limits
+MAX_SUBCATEGORIES = 200
+MAX_ENABLED_FRAMEWORKS = 100
+
+log = logging.getLogger("wiz-fw-migrator")
+
+# Policy kinds: the field name is the same on SecurityFramework, on the sub-category input and as root query.
+KINDS = {
+    "controls": {
+        "label": "Graph Control", "single": "control", "mutation": "updateControl",
+        "optional": ["type", "enabled", "severity", "builtin"], "key": None,
+    },
+    "cloudConfigurationRules": {
+        "label": "Cloud Configuration Rule", "single": "cloudConfigurationRule",
+        "mutation": "updateCloudConfigurationRule",
+        "optional": ["shortId", "enabled", "severity", "builtin", "functionAsControl"], "key": "shortId",
+    },
+    "hostConfigurationRules": {
+        "label": "Host Configuration Rule", "single": "hostConfigurationRule",
+        "mutation": "updateHostConfigurationRule",
+        "optional": ["externalId", "shortName", "enabled", "severity", "builtin"], "key": "externalId",
+    },
+}
+# Fallback attribute lists, used only when introspection is unavailable (then pruned on validation errors).
+FALLBACK_FW = ["description", "enabled", "builtin", "policyTypes"]
+FALLBACK_CAT = ["description"]
+FALLBACK_SUB = ["description"]
+NON_ATTR = ("id", "subCategories", "policies", "parent", "controlsViaRules")
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+
+def utcnow_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def norm(text):
+    return " ".join(str(text or "").split()).casefold()
+
+
+def canonical(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def sha256_of(obj):
+    return hashlib.sha256(canonical(obj).encode("utf-8")).hexdigest()
+
+
+def jwt_claims(token):
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload.encode()).decode())
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def derive_api_url(token, auth_url):
+    dc = jwt_claims(token).get("dc")
+    if not dc:
+        return None
+    host = urlparse(auth_url).netloc
+    env = "app.wiz.us" if host.endswith("wiz.us") else "gov.wiz.io" if host.endswith("gov.wiz.io") else "app.wiz.io"
+    return "https://api.%s.%s/graphql" % (dc, env)
+
+
+def write_json(path, obj):
+    tmp = path + ".part"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def read_json(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def remove_field(query, name):
+    """Remove every occurrence of selection field `name` (with its arguments and sub-selection) from a query."""
+    out, i, pat = [], 0, re.compile(r"(?<![\w$.:])%s(?![\w:])" % re.escape(name))
+    while True:
+        m = pat.search(query, i)
+        if not m:
+            out.append(query[i:])
+            break
+        out.append(query[i:m.start()])
+        j = m.end()
+        k = j
+        while k < len(query) and query[k].isspace():
+            k += 1
+        for opener, closer in (("(", ")"), ("{", "}")):
+            if k < len(query) and query[k] == opener:
+                depth = 0
+                while k < len(query):
+                    if query[k] == opener:
+                        depth += 1
+                    elif query[k] == closer:
+                        depth -= 1
+                        if depth == 0:
+                            k += 1
+                            break
+                    k += 1
+                j = k
+                while k < len(query) and query[k].isspace():
+                    k += 1
+        i = j
+    return "".join(out)
+
+
+# --------------------------------------------------------------------------- #
+# API client (same behaviour as the other scripts in the Wiz bundle)
+# --------------------------------------------------------------------------- #
+
+class WizAPIError(Exception):
+    pass
+
+
+class WizPermissionError(WizAPIError):
+    pass
+
+
+class GraphQLFieldError(WizAPIError):
+    def __init__(self, message, bad_fields):
+        super().__init__(message)
+        self.bad_fields = bad_fields
+
+
+class WizClient:
+    def __init__(self, label, auth_url, api_url, client_id, client_secret, audience="wiz-api",
+                 timeout=110, max_retries=5, pause=0.15, mutation_pause=0.5):
+        self.label = label
+        self.auth_url = auth_url
+        self.api_url = api_url
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.audience = audience
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self.pause = pause
+        self.mutation_pause = mutation_pause   # tenant-wide pool: 3 mutations/s across ALL service accounts
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": USER_AGENT})
+        self._token = None
+        self._token_exp = 0.0
+        self.requests_made = 0
+        self.mutations_made = 0
+        self.pruned = []
+
+    def _fetch_token(self):
+        resp = self.session.post(
+            self.auth_url,
+            data={"grant_type": "client_credentials", "client_id": self.client_id,
+                  "client_secret": self.client_secret, "audience": self.audience},
+            headers={"Content-Type": "application/x-www-form-urlencoded"}, timeout=self.timeout)
+        if resp.status_code != 200:
+            body = resp.text[:400]
+            hint = " (legacy tenants use audience beyond-api)" if "audience" in body.lower() else ""
+            raise WizAPIError("[%s] token request failed: HTTP %s from %s%s\n%s"
+                              % (self.label, resp.status_code, self.auth_url, hint, body))
+        data = resp.json()
+        self._token = data["access_token"]
+        self._token_exp = time.time() + max(60, int(data.get("expires_in", 86400)) - 300)
+        if not self.api_url:
+            self.api_url = derive_api_url(self._token, self.auth_url)
+            if not self.api_url:
+                raise WizAPIError("[%s] API URL not set and the token carries no `dc` claim" % self.label)
+            log.info("[%s] API URL derived from token: %s", self.label, self.api_url)
+
+    @property
+    def token(self):
+        if not self._token or time.time() >= self._token_exp:
+            self._fetch_token()
+        return self._token
+
+    def identity(self):
+        claims = jwt_claims(self.token)
+        return {"tenantId": claims.get("tid"), "dc": claims.get("dc"), "serviceAccount": claims.get("name"),
+                "apiUrl": self.api_url}
+
+    def graphql(self, query, variables=None, mutation=False):
+        attempt, refreshed = 0, False
+        while True:
+            attempt += 1
+            try:
+                resp = self.session.post(
+                    self.api_url, json={"query": query, "variables": variables or {}},
+                    headers={"Authorization": "Bearer %s" % self.token, "Content-Type": "application/json"},
+                    timeout=self.timeout)
+                self.requests_made += 1
+            except requests.RequestException as exc:
+                # A mutation whose response was lost may have been applied: never blind-retry it.
+                if mutation:
+                    raise WizAPIError("[%s] network error during a mutation (%s) - state unknown, re-run `plan`"
+                                      % (self.label, exc.__class__.__name__))
+                if attempt <= self.max_retries:
+                    delay = min(30, 0.5 * (2 ** attempt)) + random.uniform(0, 0.5)
+                    log.warning("[%s] network error (%s); retry %d/%d in %.1fs", self.label,
+                                exc.__class__.__name__, attempt, self.max_retries, delay)
+                    time.sleep(delay)
+                    continue
+                raise WizAPIError("[%s] network error after %d retries: %s" % (self.label, self.max_retries, exc))
+
+            if resp.status_code == 401 and not refreshed:
+                self._token = None
+                refreshed = True
+                continue
+            if resp.status_code == 401:
+                raise WizPermissionError("[%s] HTTP 401 with a fresh token - the API URL data center is probably "
+                                         "wrong (%s)" % (self.label, self.api_url))
+            if resp.status_code == 429:
+                ra = resp.headers.get("Retry-After")
+                delay = (min(120, max(1, int(ra))) if ra and ra.isdigit()
+                         else min(60, 2 ** attempt) + random.uniform(0, 1))
+                if attempt <= self.max_retries + 3:
+                    log.warning("[%s] HTTP 429; sleeping %.1fs", self.label, delay)
+                    time.sleep(delay)
+                    continue
+                raise WizAPIError("[%s] rate limited: gave up after %d attempts" % (self.label, attempt))
+            if resp.status_code >= 500:
+                if not mutation and attempt <= self.max_retries:
+                    delay = min(30, 0.5 * (2 ** attempt)) + random.uniform(0, 0.5)
+                    log.warning("[%s] HTTP %s; retry %d/%d in %.1fs", self.label, resp.status_code, attempt,
+                                self.max_retries, delay)
+                    time.sleep(delay)
+                    continue
+                raise WizAPIError("[%s] HTTP %s: %s" % (self.label, resp.status_code, resp.text[:300]))
+            if resp.status_code not in (200, 400):
+                raise WizAPIError("[%s] HTTP %s: %s" % (self.label, resp.status_code, resp.text[:500]))
+            try:
+                payload = resp.json()
+            except ValueError:
+                raise WizAPIError("[%s] non-JSON response (HTTP %s): %s" % (self.label, resp.status_code, resp.text[:300]))
+
+            errors = payload.get("errors") or []
+            if errors:
+                messages = "; ".join(str(e.get("message", "")) for e in errors)[:2000]
+                codes = {(e.get("extensions") or {}).get("code") for e in errors}
+                if "RATE_LIMIT_EXCEEDED" in codes and attempt <= self.max_retries + 3:
+                    delay = min(60, 2 ** attempt) + random.uniform(0, 1)
+                    log.warning("[%s] RATE_LIMIT_EXCEEDED; sleeping %.1fs", self.label, delay)
+                    time.sleep(delay)
+                    continue
+                if "UNAUTHENTICATED" in codes and not refreshed:
+                    self._token = None
+                    refreshed = True
+                    continue
+                bad = FIELD_ERR_RE.findall(messages)
+                if bad:
+                    raise GraphQLFieldError(messages, bad)
+                if codes & {"FORBIDDEN", "FORBIDDEN_IP", "UNAUTHORIZED"} or "access denied" in messages.lower():
+                    raise WizPermissionError("[%s] %s" % (self.label, messages))
+                if not mutation and payload.get("data") and all(v is not None for v in payload["data"].values()):
+                    log.warning("[%s] partial GraphQL errors (continuing): %s", self.label, messages)
+                    return payload["data"]
+                raise WizAPIError("[%s] GraphQL error: %s" % (self.label, messages))
+            if mutation:
+                self.mutations_made += 1
+                time.sleep(self.mutation_pause)
+            elif self.pause:
+                time.sleep(self.pause)
+            return payload.get("data") or {}
+
+    def query_pruning(self, query, variables=None, max_rounds=8):
+        """Run a read query; on 'Cannot query field' remove the named fields and retry (logged in .pruned)."""
+        for _ in range(max_rounds):
+            try:
+                return self.graphql(query, variables)
+            except GraphQLFieldError as exc:
+                for field, tname in exc.bad_fields:
+                    log.warning("[%s] schema: %s.%s not available - pruned", self.label, tname, field)
+                    self.pruned.append("%s.%s" % (tname, field))
+                    query = remove_field(query, field)
+        raise WizAPIError("[%s] query still invalid after %d pruning rounds" % (self.label, max_rounds))
+
+
+# --------------------------------------------------------------------------- #
+# Live schema (introspection) - never assume a field exists
+# --------------------------------------------------------------------------- #
+
+TYPE_REF = "kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } }"
+TYPE_QUERY = ("query MigratorType($n: String!) { __type(name: $n) { kind name "
+              "fields(includeDeprecated: true) { name args { name type { %s } } type { %s } } "
+              "inputFields { name type { %s } } enumValues { name } } }" % (TYPE_REF, TYPE_REF, TYPE_REF))
+
+
+def render_type(t):
+    if not t:
+        return "String"
+    if t["kind"] == "NON_NULL":
+        return render_type(t["ofType"]) + "!"
+    if t["kind"] == "LIST":
+        return "[" + render_type(t["ofType"]) + "]"
+    return t["name"]
+
+
+def base_type(t):
+    """-> (kind, name, is_list) with NON_NULL / LIST wrappers removed."""
+    is_list = False
+    while t and t.get("ofType"):
+        if t["kind"] == "LIST":
+            is_list = True
+        t = t["ofType"]
+    return (t or {}).get("kind"), (t or {}).get("name"), is_list
+
+
+class Schema:
+    def __init__(self, client):
+        self.client = client
+        self._types = {}
+        self.available = True
+        try:
+            d = client.graphql("query MigratorRoots { __schema { queryType { name } mutationType { name } } }")
+            self.query_type = d["__schema"]["queryType"]["name"]
+            self.mutation_type = (d["__schema"].get("mutationType") or {}).get("name")
+        except WizAPIError as exc:
+            log.warning("[%s] introspection unavailable (%s) - falling back to documented field names",
+                        client.label, str(exc)[:160])
+            self.available = False
+            self.query_type, self.mutation_type = "Query", "Mutation"
+
+    def type(self, name):
+        if not name or not self.available:
+            return None
+        if name not in self._types:
+            try:
+                self._types[name] = self.client.graphql(TYPE_QUERY, {"n": name}).get("__type")
+            except WizAPIError as exc:
+                log.warning("[%s] introspection of %s failed: %s", self.client.label, name, str(exc)[:160])
+                self._types[name] = None
+        return self._types[name]
+
+    def fields(self, name):
+        """name -> field dict for an OBJECT (fields) or INPUT_OBJECT (inputFields). {} when unknown."""
+        t = self.type(name)
+        if not t:
+            return {}
+        return {f["name"]: f for f in (t.get("fields") or t.get("inputFields") or [])}
+
+    def field(self, tname, fname):
+        return self.fields(tname).get(fname)
+
+    def root(self, fname):
+        return self.field(self.query_type, fname)
+
+    def mutation(self, fname):
+        return self.field(self.mutation_type, fname) if self.mutation_type else None
+
+    @staticmethod
+    def arg(field, name):
+        for a in (field or {}).get("args") or []:
+            if a["name"] == name:
+                return a
+        return None
+
+    def scalar_fields(self, tname):
+        """Names of argument-less scalar / enum fields (lists included) of an object type."""
+        out = []
+        for name, f in self.fields(tname).items():
+            kind, _, _ = base_type(f["type"])
+            if kind in ("SCALAR", "ENUM") and not f.get("args"):
+                out.append(name)
+        return out
+
+    def enum_values(self, tname):
+        t = self.type(tname)
+        return [v["name"] for v in (t or {}).get("enumValues") or []]
+
+    def pick(self, tname, wanted):
+        """The subset of `wanted` present on the type; all of `wanted` when the type is unknown (then pruned)."""
+        have = self.fields(tname)
+        return [w for w in wanted if w in have] if have else list(wanted)
+
+    def conn_selection(self, conn_type, node_sel):
+        f = self.fields(conn_type)
+        parts = ["nodes { %s }" % node_sel if (not f or "nodes" in f) else "edges { node { %s } }" % node_sel]
+        if not f or "pageInfo" in f:
+            parts.append("pageInfo { hasNextPage endCursor }")
+        if not f or "totalCount" in f:
+            parts.append("totalCount")
+        return " ".join(parts)
+
+
+def conn_nodes(conn):
+    if not conn:
+        return []
+    if conn.get("nodes") is not None:
+        return conn["nodes"]
+    return [e["node"] for e in conn.get("edges") or []]
+
+
+def paginate(client, query, variables, path, page_size):
+    """Relay pagination over the connection found at `path` in the response."""
+    out, after = [], None
+    while True:
+        data = client.query_pruning(query, dict(variables, first=page_size, after=after))
+        conn = data
+        for key in path:
+            conn = (conn or {}).get(key)
+        out.extend(conn_nodes(conn))
+        info = (conn or {}).get("pageInfo") or {}
+        if not info.get("hasNextPage") or not info.get("endCursor") or info["endCursor"] == after:
+            return out, (conn or {}).get("totalCount")
+        after = info["endCursor"]
+
+
+# --------------------------------------------------------------------------- #
+# Reading a framework (used for the source export AND for reading the target back)
+# --------------------------------------------------------------------------- #
+
+class Tenant:
+    def __init__(self, client, page_size=500):
+        self.client = client
+        self.schema = Schema(client)
+        self.page_size = page_size
+        self.notes = []
+        s = self.schema
+        self.fw_type = "SecurityFramework"
+        cat_f = s.field(self.fw_type, "categories")
+        self.cat_type = base_type(cat_f["type"])[1] if cat_f else "SecurityCategory"
+        sub_f = s.field(self.cat_type, "subCategories")
+        self.sub_type = base_type(sub_f["type"])[1] if sub_f else "SecuritySubCategory"
+        # write-side input types
+        self.create_m = s.mutation("createSecurityFramework")
+        self.update_m = s.mutation("updateSecurityFramework")
+        arg = Schema.arg(self.create_m, "input")
+        self.fw_in = base_type(arg["type"])[1] if arg else None
+        cin = s.field(self.fw_in, "categories") if self.fw_in else None
+        self.cat_in = base_type(cin["type"])[1] if cin else None
+        sin = s.field(self.cat_in, "subCategories") if self.cat_in else None
+        self.sub_in = base_type(sin["type"])[1] if sin else None
+        self._index = {}
+
+    # ---- selections -------------------------------------------------------
+    def _attrs(self, obj_type, input_type, always, fallback):
+        """Scalar attributes worth carrying: identity + whatever the write-side input type accepts."""
+        s = self.schema
+        scalars = set(s.scalar_fields(obj_type))
+        if not scalars:
+            return list(dict.fromkeys(always + fallback))
+        wanted = set(always) | (set(s.fields(input_type)) if input_type else set(fallback))
+        return [f for f in dict.fromkeys(always + sorted(wanted)) if f in scalars]
+
+    def _obj(self, tname, fname, sub):
+        return "%s { %s }" % (fname, sub) if (not self.schema.fields(tname) or fname in self.schema.fields(tname)) else ""
+
+    def framework_selection(self):
+        s = self.schema
+        fw = self._attrs(self.fw_type, self.fw_in, ["id", "name", "description", "enabled", "builtin", "policyTypes"], FALLBACK_FW)
+        cat = self._attrs(self.cat_type, self.cat_in, ["id", "name", "description", "externalId"], FALLBACK_CAT)
+        sub = self._attrs(self.sub_type, self.sub_in, ["id", "title", "description", "externalId"], FALLBACK_SUB)
+        sub_sel = " ".join(sub + [self._obj(self.sub_type, "parent", "id title")]
+                           + ([self._obj(self.sub_type, "tags", "key value")] if s.field(self.sub_type, "tags") else []))
+        cat_sel = " ".join(cat + [self._obj(self.cat_type, "parent", "id name"), "subCategories { %s }" % sub_sel])
+        return " ".join(fw + [self._obj(self.fw_type, "parentFramework", "id name"),
+                              self._obj(self.fw_type, "project", "id name slug"),
+                              "categories { %s }" % cat_sel])
+
+    def node_selection(self, kind, with_subcats):
+        s = self.schema
+        f = s.root(kind)
+        conn = base_type(f["type"])[1] if f else None
+        nf = s.field(conn, "nodes") if conn else None
+        ntype = base_type(nf["type"])[1] if nf else None
+        parts = ["id", "name"] + s.pick(ntype, KINDS[kind]["optional"])
+        if with_subcats:
+            parts.append("securitySubCategories { id }")
+        if kind == "controls" and (not s.fields(ntype) or "sourceCloudConfigurationRule" in s.fields(ntype)):
+            parts.append("sourceCloudConfigurationRule { id name }")
+        return " ".join(parts), conn
+
+    # ---- frameworks -------------------------------------------------------
+    def list_frameworks(self):
+        sel = " ".join(["id", "name"] + self.schema.pick(self.fw_type, ["builtin", "enabled", "description"]))
+        f = self.schema.root("securityFrameworks")
+        conn = base_type(f["type"])[1] if f else None
+        q = "query MigratorFrameworks($first: Int, $after: String) { securityFrameworks(first: $first, after: $after) { %s } }" \
+            % self.schema.conn_selection(conn, sel)
+        nodes, _ = paginate(self.client, q, {}, ["securityFrameworks"], min(self.page_size, 500))
+        return nodes
+
+    def find_framework(self, fw_id=None, name=None, custom_only=True):
+        frameworks = self.list_frameworks()
+        if fw_id:
+            hits = [f for f in frameworks if f["id"] == fw_id]
+        else:
+            hits = [f for f in frameworks if norm(f["name"]) == norm(name)]
+        if custom_only:
+            hits = [f for f in hits if not f.get("builtin")]
+        return hits, frameworks
+
+    def read_framework(self, fw_id):
+        """-> portable bundle-shaped dict for one framework, including every Policy mapping."""
+        q = "query MigratorFramework($id: ID!) { securityFramework(id: $id) { %s } }" % self.framework_selection()
+        fw = self.client.query_pruning(q, {"id": fw_id}).get("securityFramework")
+        if not fw:
+            raise WizAPIError("[%s] framework %s not found" % (self.client.label, fw_id))
+        categories = fw.pop("categories", None) or []
+        for kind in KINDS:
+            fw.pop(kind, None)
+        sub_ids = {s["id"] for c in categories for s in c.get("subCategories") or []}
+        for c in categories:
+            for s in c.get("subCategories") or []:
+                s["policies"] = {k: [] for k in KINDS}
+                s["controlsViaRules"] = []
+        by_sub = {s["id"]: s for c in categories for s in c.get("subCategories") or []}
+        policies, strategies = {}, {}
+        for kind in KINDS:
+            nodes, strategy = self._fetch_mapped(fw_id, sub_ids, kind)
+            strategies[kind] = strategy
+            policies[kind] = {}
+            for n in nodes:
+                mapped = sorted({s["id"] for s in n.pop("securitySubCategories", None) or [] if s["id"] in sub_ids})
+                if not mapped:
+                    continue
+                n["builtin"] = is_builtin(kind, n)
+                policies[kind][n["id"]] = n
+                # A Cloud Configuration Rule functioning as a Control follows its rule: tracked, never written.
+                via_rule = kind == "controls" and n.get("type") == "CLOUD_CONFIGURATION"
+                for sid in mapped:
+                    (by_sub[sid]["controlsViaRules"] if via_rule else by_sub[sid]["policies"][kind]).append(n["id"])
+        for s in by_sub.values():
+            s["controlsViaRules"].sort()
+            for kind in KINDS:
+                s["policies"][kind].sort()
+        return {"framework": fw, "categories": categories, "policies": policies,
+                "schema": {"mappingReadStrategy": strategies, "pruned": sorted(set(self.client.pruned)),
+                           "attributeSources": {"framework": self.fw_in, "category": self.cat_in, "subCategory": self.sub_in}}}
+
+    def _fetch_mapped(self, fw_id, sub_ids, kind):
+        s, c = self.schema, self.client
+        sel, conn = self.node_selection(kind, with_subcats=True)
+        if not sub_ids:
+            return [], "none"
+        expected = None
+        # A) the connection on SecurityFramework itself (documented in the WIN reference)
+        f = s.field(self.fw_type, kind)
+        if f and Schema.arg(f, "first"):
+            can_page = bool(Schema.arg(f, "after"))
+            nconn = base_type(f["type"])[1]
+            q = ("query MigratorFw_%s($id: ID!, $first: Int%s) { securityFramework(id: $id) { %s(first: $first%s) { %s } } }"
+                 % (kind, ", $after: String" if can_page else "", kind, ", after: $after" if can_page else "",
+                    s.conn_selection(nconn, sel)))
+            try:
+                if can_page:
+                    nodes, expected = paginate(c, q, {"id": fw_id}, ["securityFramework", kind], self.page_size)
+                    return nodes, "framework-connection"
+                data = c.query_pruning(q, {"id": fw_id, "first": self.page_size})
+                conn_data = (data.get("securityFramework") or {}).get(kind) or {}
+                nodes, expected = conn_nodes(conn_data), conn_data.get("totalCount")
+                if not (conn_data.get("pageInfo") or {}).get("hasNextPage") and (expected is None or expected <= len(nodes)):
+                    return nodes, "framework-connection"
+                self.notes.append("%s: framework connection cannot page (%s of %s) - using the root query"
+                                  % (kind, len(nodes), expected))
+            except WizPermissionError:
+                raise
+            except WizAPIError as exc:
+                self.notes.append("%s: framework connection failed (%s) - using the root query" % (kind, str(exc)[:120]))
+        # B) root query with a framework filter
+        root = s.root(kind)
+        farg = Schema.arg(root, "filterBy")
+        ftype = base_type(farg["type"])[1] if farg else None
+        q = ("query Migrator_%s($first: Int, $after: String%s) { %s(first: $first, after: $after%s) { %s } }"
+             % (kind, ", $filterBy: %s" % ftype if ftype else "", kind, ", filterBy: $filterBy" if ftype else "",
+                s.conn_selection(conn, sel)))
+        ffields = s.fields(ftype) if ftype else {}
+        tried = []
+        for key, value in (("securityFramework", [fw_id]), ("frameworkCategory", [fw_id]),
+                           ("securitySubCategory", sorted(sub_ids)), ("securitySubCategories", sorted(sub_ids))):
+            if key not in ffields:
+                continue
+            if not base_type(ffields[key]["type"])[2]:
+                if len(value) != 1:
+                    continue
+                value = value[0]
+            try:
+                nodes, _ = paginate(c, q, {"filterBy": {key: value}}, [kind], self.page_size)
+            except WizPermissionError:
+                raise
+            except WizAPIError as exc:
+                self.notes.append("%s: filter %s rejected (%s)" % (kind, key, str(exc)[:120]))
+                continue
+            nodes = [n for n in nodes if {x["id"] for x in n.get("securitySubCategories") or []} & sub_ids]
+            tried.append(key)
+            if nodes:
+                return nodes, "root-filter:%s" % key
+        if tried and not expected:
+            return [], "root-filter:%s (no mapped rules)" % "/".join(tried)
+        # C) full scan, filtered client-side (slow for Host Configuration Rules, always correct)
+        log.warning("[%s] %s: no usable framework filter - scanning every rule (slow)", c.label, kind)
+        nodes, _ = paginate(c, q, {"filterBy": {}} if ftype else {}, [kind], self.page_size)
+        return [n for n in nodes if {x["id"] for x in n.get("securitySubCategories") or []} & sub_ids], "full-scan"
+
+    # ---- policy index on the target ---------------------------------------
+    def policy_index(self, kind, wanted):
+        """Candidate Policies of one kind on this tenant. `wanted` = {id: expected name or None}. An id filter is
+        tried first; unless every wanted id comes back under its expected name, the whole type is listed."""
+        wanted_ids = set(wanted)
+        if kind in self._index:
+            return self._index[kind]
+        s, c = self.schema, self.client
+        sel, conn = self.node_selection(kind, with_subcats=False)
+        root = s.root(kind)
+        farg = Schema.arg(root, "filterBy")
+        ftype = base_type(farg["type"])[1] if farg else None
+        q = ("query MigratorIndex_%s($first: Int, $after: String%s) { %s(first: $first, after: $after%s) { %s } }"
+             % (kind, ", $filterBy: %s" % ftype if ftype else "", kind, ", filterBy: $filterBy" if ftype else "",
+                s.conn_selection(conn, sel)))
+        nodes, all_by_id = {}, False
+        idf = s.fields(ftype).get("id") if ftype else None
+        if idf and base_type(idf["type"])[2] and wanted_ids:
+            ids = sorted(wanted_ids)
+            try:
+                for i in range(0, len(ids), 100):
+                    got, _ = paginate(c, q, {"filterBy": {"id": ids[i:i + 100]}}, [kind], self.page_size)
+                    nodes.update({n["id"]: n for n in got if n["id"] in wanted_ids})
+                all_by_id = all(i in nodes and (wanted[i] is None or norm(nodes[i]["name"]) == norm(wanted[i]))
+                                for i in ids)
+            except WizPermissionError:
+                raise
+            except WizAPIError as exc:
+                self.notes.append("%s: id filter not usable (%s)" % (kind, str(exc)[:120]))
+        if not all_by_id:
+            log.info("[%s] indexing %s (full listing)...", c.label, kind)
+            got, _ = paginate(c, q, {"filterBy": {}} if ftype else {}, [kind], self.page_size)
+            nodes.update({n["id"]: n for n in got})
+        for n in nodes.values():
+            n["builtin"] = is_builtin(kind, n)
+        self._index[kind] = {"nodes": nodes, "complete": not all_by_id}
+        return self._index[kind]
+
+    def policy_subcategories(self, kind, pid):
+        """Current sub-category ids of one Policy (every framework), read right before a policy-side patch."""
+        s, c = self.schema, self.client
+        single = KINDS[kind]["single"]
+        if s.root(single) or not s.available:
+            q = "query MigratorOne_%s($id: ID!) { %s(id: $id) { id securitySubCategories { id } } }" % (kind, single)
+            node = c.graphql(q, {"id": pid}).get(single)
+        else:
+            root = s.root(kind)
+            ftype = base_type(Schema.arg(root, "filterBy")["type"])[1]
+            q = "query MigratorOneF_%s($f: %s) { %s(first: 1, filterBy: $f) { nodes { id securitySubCategories { id } } } }" \
+                % (kind, ftype, kind)
+            got = conn_nodes(c.graphql(q, {"f": {"id": [pid]}}).get(kind))
+            node = got[0] if got else None
+        if not node:
+            raise WizAPIError("[%s] %s %s not found" % (c.label, kind, pid))
+        return [x["id"] for x in node.get("securitySubCategories") or []]
+
+    def find_project(self, project):
+        f = self.schema.root("projects")
+        if not f and self.schema.available:
+            return None
+        q = "query MigratorProjects($first: Int, $after: String) { projects(first: $first, after: $after) { nodes { id name slug } pageInfo { hasNextPage endCursor } } }"
+        nodes, _ = paginate(self.client, q, {}, ["projects"], min(self.page_size, 500))
+        for key in ("slug", "name"):
+            hits = [p for p in nodes if project.get(key) and norm(p.get(key)) == norm(project.get(key))]
+            if len(hits) == 1:
+                return hits[0]
+        return None
+
+    def mapping_mode(self, kind):
+        """framework = the framework mutation carries the mapping; policy = patch each Policy; none."""
+        s = self.schema
+        if self.sub_in and kind in s.fields(self.sub_in):
+            return "framework"
+        return "policy" if self.can_patch(kind) else "none"
+
+    def can_patch(self, kind):
+        s = self.schema
+        arg = Schema.arg(s.mutation(KINDS[kind]["mutation"]), "input")
+        if not arg:
+            return False
+        patch = s.field(base_type(arg["type"])[1], "patch")
+        return bool(patch and "securitySubCategories" in s.fields(base_type(patch["type"])[1]))
+
+
+def is_builtin(kind, node):
+    if isinstance(node.get("builtin"), bool):
+        return node["builtin"]
+    if kind == "controls":          # no `builtin` flag on Control: built-in ids are wc-id-<n>
+        return str(node.get("id", "")).startswith("wc-id-")
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# export
+# --------------------------------------------------------------------------- #
+
+def do_export(src, fw_id, name):
+    hits, frameworks = src.find_framework(fw_id=fw_id, name=name, custom_only=False)
+    if not hits:
+        custom = sorted(f["name"] for f in frameworks if not f.get("builtin"))
+        raise WizAPIError("framework not found on the source tenant. Custom frameworks there: %s" % (custom or "none"))
+    if len(hits) > 1:
+        raise WizAPIError("%d frameworks share that name - use --framework-id (%s)" % (len(hits), [h["id"] for h in hits]))
+    if hits[0].get("builtin"):
+        raise WizAPIError("'%s' is a built-in framework - it already exists on every tenant. Duplicate it first "
+                          "if you need a tailored copy." % hits[0]["name"])
+    body = src.read_framework(hits[0]["id"])
+    bundle = {"bundleVersion": BUNDLE_VERSION, "tool": USER_AGENT, "exportedAt": utcnow_iso(),
+              "source": src.client.identity()}
+    bundle.update(body)
+    bundle["notes"] = list(src.notes)
+    bundle["counts"] = counts_of(bundle)
+    if bundle["counts"]["subCategories"] and not any(bundle["counts"][k] for k in KINDS):
+        bundle["notes"].append("no Policy mapping was found for any sub-category - confirm in the console that the "
+                               "framework really has none before trusting this bundle")
+        log.warning(bundle["notes"][-1])
+    bundle["sha256"] = sha256_of({k: bundle[k] for k in ("framework", "categories", "policies")})
+    problems = structure_problems(bundle)
+    if problems:
+        raise WizAPIError("the source framework cannot be migrated safely:\n  - " + "\n  - ".join(problems))
+    return bundle
+
+
+def counts_of(b):
+    subs = [s for c in b["categories"] for s in c.get("subCategories") or []]
+    out = {"categories": len(b["categories"]), "subCategories": len(subs),
+           "subCategoriesWithoutPolicies": sum(1 for s in subs if not any(s["policies"].values()))}
+    for kind in KINDS:
+        out[kind] = len(b["policies"].get(kind) or {})
+        out[kind + "Mappings"] = sum(len(s["policies"][kind]) for s in subs)
+    return out
+
+
+def structure_problems(b):
+    out, seen = [], set()
+    if len(b["categories"]) > MAX_CATEGORIES:
+        out.append("%d categories (limit %d)" % (len(b["categories"]), MAX_CATEGORIES))
+    for c in b["categories"]:
+        if norm(c["name"]) in seen:
+            out.append("duplicate category name '%s' - names are the matching key between tenants" % c["name"])
+        seen.add(norm(c["name"]))
+        titles = set()
+        if len(c.get("subCategories") or []) > MAX_SUBCATEGORIES:
+            out.append("category '%s' has more than %d sub-categories" % (c["name"], MAX_SUBCATEGORIES))
+        for s in c.get("subCategories") or []:
+            if norm(s["title"]) in titles:
+                out.append("duplicate sub-category title '%s' in category '%s'" % (s["title"], c["name"]))
+            titles.add(norm(s["title"]))
+    return out
+
+
+def check_bundle(bundle):
+    if bundle.get("bundleVersion") != BUNDLE_VERSION:
+        raise WizAPIError("unsupported bundle version %r" % bundle.get("bundleVersion"))
+    actual = sha256_of({k: bundle[k] for k in ("framework", "categories", "policies")})
+    if actual != bundle.get("sha256"):
+        raise WizAPIError("bundle checksum mismatch - the file was edited after export. Re-export, or put manual "
+                          "decisions in --policy-map instead of editing the bundle.")
+
+
+# --------------------------------------------------------------------------- #
+# plan
+# --------------------------------------------------------------------------- #
+
+def resolve_policy(kind, src, index, override):
+    """-> (target_id | None, how, warnings)"""
+    nodes = index["nodes"]
+    warns = []
+    if override:
+        if override not in nodes and index["complete"]:
+            return None, "override-not-found", ["--policy-map points at %s which does not exist on the target" % override]
+        return override, "policy-map", warns
+    same = nodes.get(src["id"])
+    if same:
+        if norm(same["name"]) != norm(src["name"]):
+            if not (src.get("builtin") and same.get("builtin")):
+                same = None      # same id, different custom object: do not trust it
+            else:
+                warns.append("name differs on target ('%s') - built-in at a different policy-update version" % same["name"])
+        if same:
+            return same["id"], "id", warns + state_warnings(src, same)
+    pool = list(nodes.values())
+    key = KINDS[kind]["key"]
+    if key and src.get(key):
+        hits = [n for n in pool if n.get(key) == src[key] and n.get("builtin") == src.get("builtin")]
+        if len(hits) == 1:
+            if norm(hits[0]["name"]) != norm(src["name"]):
+                warns.append("matched on %s; name differs on target ('%s')" % (key, hits[0]["name"]))
+            return hits[0]["id"], key, warns + state_warnings(src, hits[0])
+    hits = [n for n in pool if norm(n["name"]) == norm(src["name"])]
+    if len(hits) > 1:
+        narrowed = [n for n in hits if n.get("builtin") == src.get("builtin")]
+        hits = narrowed or hits
+    if len(hits) > 1 and src.get("type"):
+        narrowed = [n for n in hits if n.get("type") == src.get("type")]
+        hits = narrowed or hits
+    if len(hits) == 1:
+        if hits[0].get("builtin") != src.get("builtin") and None not in (hits[0].get("builtin"), src.get("builtin")):
+            warns.append("origin differs: source is %s, target is %s"
+                         % ("built-in" if src.get("builtin") else "custom", "built-in" if hits[0].get("builtin") else "custom"))
+        return hits[0]["id"], "name", warns + state_warnings(src, hits[0])
+    if len(hits) > 1:
+        return None, "ambiguous", ["%d target Policies share this name: %s" % (len(hits), ", ".join(h["id"] for h in hits[:6]))]
+    return None, "missing", []
+
+
+def state_warnings(src, dst):
+    out = []
+    if src.get("enabled") is True and dst.get("enabled") is False:
+        out.append("DISABLED on target - it will not be assessed (and silently raises the framework score)")
+    if src.get("severity") and dst.get("severity") and src["severity"] != dst["severity"]:
+        out.append("severity %s on source, %s on target" % (src["severity"], dst["severity"]))
+    return out
+
+
+def build_plan(bundle, dst, opts):
+    check_bundle(bundle)
+    src_fw = bundle["framework"]
+    target_name = opts.get("target_name") or src_fw["name"]
+    ident = dst.client.identity()
+    same_tenant = ident.get("tenantId") and ident["tenantId"] == (bundle.get("source") or {}).get("tenantId")
+    if same_tenant and not opts.get("same_tenant") and norm(target_name) == norm(src_fw["name"]):
+        raise WizAPIError("source and target are the SAME tenant (%s). Check that the two credential sets are not "
+                          "swapped; use --same-tenant only for an in-place restore." % ident["tenantId"])
+    plan = {"tool": USER_AGENT, "plannedAt": utcnow_iso(), "bundleSha256": bundle["sha256"],
+            "source": bundle.get("source"), "target": ident, "targetName": target_name,
+            "blockers": [], "warnings": [], "notes": []}
+    if not dst.create_m or not dst.fw_in:
+        plan["blockers"].append("createSecurityFramework is not visible in the target schema (introspection)")
+
+    # existing target framework?
+    hits, frameworks = dst.find_framework(name=target_name, custom_only=False)
+    if any(h.get("builtin") for h in hits):
+        plan["blockers"].append("a BUILT-IN framework is already named '%s' on the target - use --target-name" % target_name)
+        hits = [h for h in hits if not h.get("builtin")]
+    if len(hits) > 1:
+        plan["blockers"].append("%d custom frameworks are named '%s' on the target" % (len(hits), target_name))
+    current = dst.read_framework(hits[0]["id"]) if len(hits) == 1 else None
+    plan["action"] = "UPDATE" if current else "CREATE"
+    plan["targetFrameworkId"] = hits[0]["id"] if current else None
+    plan["targetStateSha256"] = sha256_of({k: current[k] for k in ("framework", "categories")}) if current else None
+    plan["enabledFrameworksOnTarget"] = sum(1 for f in frameworks if f.get("enabled"))
+
+    # enabled state
+    want = opts.get("enabled", "disabled")
+    if want == "keep":
+        enabled = current["framework"].get("enabled") if current else False
+    else:
+        enabled = bool(src_fw.get("enabled")) if want == "source" else (want == "enabled")
+    plan["enabled"] = enabled
+    if enabled and not (current and current["framework"].get("enabled")) and plan["enabledFrameworksOnTarget"] >= MAX_ENABLED_FRAMEWORKS:
+        plan["blockers"].append("target already has %d enabled frameworks (limit %d)" % (plan["enabledFrameworksOnTarget"], MAX_ENABLED_FRAMEWORKS))
+
+    # policies
+    overrides = opts.get("policy_map") or {}
+    resolution, unresolved = {}, []
+    for kind, meta in KINDS.items():
+        resolution[kind] = {}
+        src_pol = bundle["policies"].get(kind) or {}
+        if not src_pol:
+            continue
+        mode = dst.mapping_mode(kind)
+        wanted = {v: None for v in (overrides.get(kind) or {}).values()}
+        wanted.update({pid: p["name"] for pid, p in src_pol.items()
+                       if not (kind == "controls" and p.get("type") == "CLOUD_CONFIGURATION")})
+        index = dst.policy_index(kind, wanted)
+        for pid, p in sorted(src_pol.items(), key=lambda kv: kv[1]["name"]):
+            entry = {"sourceId": pid, "name": p["name"], "builtin": p.get("builtin")}
+            if kind == "controls" and p.get("type") == "CLOUD_CONFIGURATION":
+                # A Cloud Configuration Rule functioning as a Control: the mapping lives on the rule.
+                src_rule = (p.get("sourceCloudConfigurationRule") or {}).get("id")
+                entry.update({"targetId": None, "how": "via-cloud-configuration-rule", "warnings": []})
+                if src_rule not in (bundle["policies"].get("cloudConfigurationRules") or {}):
+                    entry["warnings"].append("its source rule is not mapped in the bundle - check this Control by hand")
+                resolution[kind][pid] = entry
+                continue
+            tid, how, warns = resolve_policy(kind, p, index, (overrides.get(kind) or {}).get(pid))
+            entry.update({"targetId": tid, "how": how, "warnings": warns})
+            resolution[kind][pid] = entry
+            if not tid:
+                unresolved.append({"kind": kind, "sourceId": pid, "name": p["name"], "builtin": p.get("builtin"),
+                                   "reason": how, "detail": "; ".join(warns),
+                                   "subCategories": sub_titles_of(bundle, kind, pid)})
+        if mode == "none" and any(e.get("targetId") for e in resolution[kind].values()):
+            plan["blockers"].append("%s mappings cannot be written: neither the sub-category input nor %s exposes them "
+                                    "on the target schema" % (meta["label"], meta["mutation"]))
+    disabled = sum(1 for k in KINDS for e in resolution[k].values()
+                   if e.get("targetId") and any(w.startswith("DISABLED") for w in e["warnings"]))
+    if disabled:
+        plan["warnings"].append("%d mapped Policies are enabled on the source but DISABLED on the target: the framework "
+                                "will score higher there for the wrong reason" % disabled)
+    plan["mappingModes"] = {k: dst.mapping_mode(k) for k in KINDS if bundle["policies"].get(k)}
+    plan["resolution"] = resolution
+    plan["unresolved"] = unresolved
+    if unresolved and opts.get("on_unresolved", "fail") == "fail":
+        plan["blockers"].append("%d mapped Policies do not resolve on the target (see 'unresolved'). Create or fix them "
+                                "there, add them to --policy-map, or accept the gap with --on-unresolved skip"
+                                % len(unresolved))
+
+    # project scope
+    project = src_fw.get("project")
+    plan["project"] = None
+    if project and not opts.get("drop_project_scope"):
+        mapped = (opts.get("project_map") or {}).get(project["id"])
+        found = {"id": mapped, "name": "(--project-map)"} if mapped else dst.find_project(project)
+        if not found:
+            plan["blockers"].append("source framework is scoped to Project '%s' and no single Project with that slug/name "
+                                    "exists on the target (--project-map SRC=DST or --drop-project-scope)" % project.get("name"))
+        elif dst.fw_in and not ({"project", "projectId"} & set(dst.schema.fields(dst.fw_in))):
+            plan["warnings"].append("target schema has no Project field on the framework input - scope must be set in the console")
+        else:
+            plan["project"] = found
+    elif project:
+        plan["warnings"].append("Project scope '%s' dropped on request - the target framework will be tenant-wide" % project.get("name"))
+
+    plan["desired"] = desired_state(bundle, dst, current, resolution, opts, plan)
+    plan["diff"] = diff_states(plan["desired"], current, opts.get("prune"))
+    if current and plan["diff"]["extraCategories"] + plan["diff"]["extraSubCategories"] and not opts.get("prune"):
+        plan["notes"].append("target has categories / sub-categories that are not in the bundle - kept (use --prune to mirror exactly)")
+    plan["notes"].extend(dst.notes)
+    plan["schemaPruned"] = sorted(set(dst.client.pruned))
+    plan["fingerprint"] = sha256_of({k: plan[k] for k in ("bundleSha256", "targetName", "action", "targetFrameworkId",
+                                                           "targetStateSha256", "enabled", "desired", "mappingModes")})
+    plan["target"] = ident
+    return plan, current
+
+
+def sub_titles_of(bundle, kind, pid):
+    return ["%s / %s" % (c["name"], s["title"]) for c in bundle["categories"]
+            for s in c.get("subCategories") or [] if pid in s["policies"][kind]]
+
+
+def desired_state(bundle, dst, current, resolution, opts, plan):
+    """Target-shaped categories: target ids where a category / sub-category already exists, target policy ids."""
+    cur_cats = {norm(c["name"]): c for c in (current or {}).get("categories") or []}
+    out = []
+    for c in bundle["categories"]:
+        cc = cur_cats.get(norm(c["name"]))
+        cur_subs = {norm(s["title"]): s for s in (cc or {}).get("subCategories") or []}
+        dc = {"id": (cc or {}).get("id"), "attrs": {k: v for k, v in c.items() if k not in NON_ATTR},
+              "parent": (c.get("parent") or {}).get("id"), "subCategories": []}
+        for s in c.get("subCategories") or []:
+            cs = cur_subs.get(norm(s["title"]))
+            pol = {}
+            for kind in KINDS:
+                ids = [resolution[kind][p]["targetId"] for p in s["policies"][kind]
+                       if resolution.get(kind, {}).get(p, {}).get("targetId")]
+                pol[kind] = sorted(set(ids))
+            dc["subCategories"].append({"id": (cs or {}).get("id"),
+                                        "attrs": {k: v for k, v in s.items() if k not in NON_ATTR},
+                                        "parent": (s.get("parent") or {}).get("id"), "policies": pol})
+        if not opts.get("prune"):
+            wanted = {norm(s["title"]) for s in c.get("subCategories") or []}
+            for title, cs in cur_subs.items():
+                if title not in wanted:
+                    dc["subCategories"].append(carry(cs, "subCategory"))
+        out.append(dc)
+    if not opts.get("prune"):
+        wanted = {norm(c["name"]) for c in bundle["categories"]}
+        for name, cc in cur_cats.items():
+            if name not in wanted:
+                kept = carry(cc, "category")
+                kept["subCategories"] = [carry(s, "subCategory") for s in cc.get("subCategories") or []]
+                out.append(kept)
+    fw_attrs = {k: v for k, v in bundle["framework"].items()
+                if k not in ("id", "name", "enabled", "builtin", "policyTypes", "project", "parentFramework")}
+    return {"frameworkAttrs": fw_attrs, "categories": out,
+            "parentFrameworkId": (bundle["framework"].get("parentFramework") or {}).get("id")}
+
+
+def carry(obj, what):
+    out = {"id": obj["id"], "carried": True, "parent": (obj.get("parent") or {}).get("id"),
+           "attrs": {k: v for k, v in obj.items() if k not in NON_ATTR}}
+    if what == "subCategory":
+        out["policies"] = {k: sorted(obj["policies"][k]) for k in KINDS}
+    return out
+
+
+def diff_states(desired, current, prune):
+    d = {"newCategories": [], "newSubCategories": [], "extraCategories": [], "extraSubCategories": [],
+         "mappingsToAdd": 0, "mappingsToRemove": 0}
+    cur_subs = {s["id"]: s for c in (current or {}).get("categories") or [] for s in c.get("subCategories") or []}
+    seen_c, seen_s = set(), set()
+    for c in desired["categories"]:
+        if c.get("carried"):
+            d["extraCategories"].append(c["attrs"].get("name"))
+        elif not c["id"]:
+            d["newCategories"].append(c["attrs"].get("name"))
+        seen_c.add(c["id"])
+        for s in c["subCategories"]:
+            label = "%s / %s" % (c["attrs"].get("name"), s["attrs"].get("title"))
+            seen_s.add(s["id"])
+            if s.get("carried"):
+                if not c.get("carried"):
+                    d["extraSubCategories"].append(label)
+                continue
+            if not s["id"]:
+                d["newSubCategories"].append(label)
+            cur = (cur_subs.get(s["id"]) or {}).get("policies") or {}
+            for kind in KINDS:
+                want, have = set(s["policies"][kind]), set(cur.get(kind) or [])
+                d["mappingsToAdd"] += len(want - have)
+                d["mappingsToRemove"] += len(have - want)
+    if prune and current:
+        for c in current["categories"]:
+            if c["id"] not in seen_c:
+                d["extraCategories"].append(c["name"])
+            for s in c.get("subCategories") or []:
+                if s["id"] not in seen_s and c["id"] in seen_c:
+                    d["extraSubCategories"].append("%s / %s" % (c["name"], s["title"]))
+    return d
+
+
+def plan_markdown(plan, bundle):
+    c, d, L = bundle["counts"], plan["diff"], []
+    L.append("# Wiz framework migration plan - %s" % plan["targetName"])
+    L.append("")
+    L.append("| | |")
+    L.append("|---|---|")
+    L.append("| Source tenant | `%s` (dc %s) |" % ((plan.get("source") or {}).get("tenantId"), (plan.get("source") or {}).get("dc")))
+    L.append("| Target tenant | `%s` (dc %s) |" % (plan["target"].get("tenantId"), plan["target"].get("dc")))
+    L.append("| Action | **%s**%s |" % (plan["action"], " of `%s`" % plan["targetFrameworkId"] if plan["targetFrameworkId"] else ""))
+    L.append("| Framework state after apply | %s |" % ("enabled" if plan["enabled"] else "disabled"))
+    L.append("| Project scope | %s |" % ((plan.get("project") or {}).get("name") or "tenant-wide"))
+    L.append("| Bundle | sha256 `%s`, exported %s |" % (plan["bundleSha256"][:16], bundle.get("exportedAt")))
+    L.append("| Plan fingerprint | `%s` |" % plan["fingerprint"][:16])
+    L.append("")
+    L.append("## Structure")
+    L.append("")
+    L.append("%d categories, %d sub-categories in the bundle (%d sub-categories carry no Policy)."
+             % (c["categories"], c["subCategories"], c["subCategoriesWithoutPolicies"]))
+    L.append("New on target: %d categories, %d sub-categories. Mappings to add: %d, to remove: %d."
+             % (len(d["newCategories"]), len(d["newSubCategories"]), d["mappingsToAdd"], d["mappingsToRemove"]))
+    if d["extraCategories"] or d["extraSubCategories"]:
+        L.append("Only on target: %d categories, %d sub-categories." % (len(d["extraCategories"]), len(d["extraSubCategories"])))
+    L.append("")
+    L.append("## Policy resolution")
+    L.append("")
+    L.append("| Policy type | In bundle | Resolved | By id | By key | By name | Via rule | Unresolved | Write mode |")
+    L.append("|---|---|---|---|---|---|---|---|---|")
+    for kind, meta in KINDS.items():
+        r = list((plan["resolution"].get(kind) or {}).values())
+        if not r:
+            continue
+        how = lambda *h: sum(1 for e in r if e["how"] in h)  # noqa: E731
+        L.append("| %s | %d | %d | %d | %d | %d | %d | %d | %s |" % (
+            meta["label"], len(r), sum(1 for e in r if e["targetId"]), how("id"), how("shortId", "externalId", "policy-map"),
+            how("name"), how("via-cloud-configuration-rule"), how("missing", "ambiguous", "override-not-found"),
+            plan["mappingModes"].get(kind)))
+    L.append("")
+    for title, items in (("Blockers", plan["blockers"]), ("Warnings", plan["warnings"]), ("Notes", plan["notes"])):
+        if items:
+            L.append("## %s" % title)
+            L.append("")
+            L.extend("- %s" % i for i in items)
+            L.append("")
+    if plan["unresolved"]:
+        L.append("## Unresolved Policies")
+        L.append("")
+        L.append("| Type | Name | Origin | Reason | Mapped under |")
+        L.append("|---|---|---|---|---|")
+        for u in plan["unresolved"]:
+            L.append("| %s | %s | %s | %s %s | %s |" % (KINDS[u["kind"]]["label"], u["name"].replace("|", "/"),
+                                                         "built-in" if u["builtin"] else "custom", u["reason"],
+                                                         u["detail"], "; ".join(u["subCategories"][:3]).replace("|", "/")))
+        L.append("")
+    flagged = [(k, e) for k in KINDS for e in (plan["resolution"].get(k) or {}).values() if e["warnings"] and e["targetId"]]
+    if flagged:
+        L.append("## Resolved with a warning (%d)" % len(flagged))
+        L.append("")
+        L.append("| Type | Name | Matched by | Warning |")
+        L.append("|---|---|---|---|")
+        for kind, e in flagged[:200]:
+            L.append("| %s | %s | %s | %s |" % (KINDS[kind]["label"], e["name"].replace("|", "/"), e["how"], "; ".join(e["warnings"])))
+        if len(flagged) > 200:
+            L.append("| | ... %d more in plan.json | | |" % (len(flagged) - 200))
+        L.append("")
+    return "\n".join(L) + "\n"
+
+
+# --------------------------------------------------------------------------- #
+# apply
+# --------------------------------------------------------------------------- #
+
+def copy_scalars(schema, input_type, attrs, skip, dropped):
+    """Carry every attribute that the target input type accepts as a scalar / enum; record what is dropped."""
+    out, fields = {}, schema.fields(input_type)
+    for name, value in attrs.items():
+        if name in skip or value is None:
+            continue
+        f = fields.get(name)
+        if not f:
+            dropped.add("%s.%s" % (input_type, name))
+            continue
+        kind, tname, _ = base_type(f["type"])
+        if kind == "ENUM":
+            allowed = schema.enum_values(tname)
+            if allowed and value not in allowed:
+                dropped.add("%s.%s=%s (enum value unknown on target)" % (input_type, name, value))
+                continue
+        if kind in ("SCALAR", "ENUM"):
+            out[name] = value
+    return out
+
+
+def framework_input(plan, dst, input_type, valid_parents, dropped):
+    """Build the framework input / patch for the target, from its live input types."""
+    s = dst.schema
+    fields = s.fields(input_type)
+    cat_in = base_type(fields["categories"]["type"])[1] if "categories" in fields else dst.cat_in
+    sub_f = s.field(cat_in, "subCategories")
+    sub_in = base_type(sub_f["type"])[1] if sub_f else dst.sub_in
+    cat_fields, sub_fields = s.fields(cat_in), s.fields(sub_in)
+    tag_in = base_type(sub_fields["tags"]["type"])[1] if "tags" in sub_fields else None
+    body = copy_scalars(s, input_type, plan["desired"]["frameworkAttrs"], {"categories", "project", "projectId"}, dropped)
+    if "name" in fields:
+        body["name"] = plan["targetName"]
+    if "enabled" in fields:
+        body["enabled"] = plan["enabled"]
+    if plan.get("project"):
+        for key in ("project", "projectId"):
+            if key in fields:
+                body[key] = plan["project"]["id"]
+                break
+    cats = []
+    for c in plan["desired"]["categories"]:
+        ci = copy_scalars(s, cat_in, c["attrs"], {"subCategories", "id", "parent"}, dropped)
+        if c.get("id") and "id" in cat_fields:
+            ci["id"] = c["id"]
+        if c.get("parent") in valid_parents and "parent" in cat_fields:
+            ci["parent"] = c["parent"]
+        ci["subCategories"] = []
+        for sub in c["subCategories"]:
+            si = copy_scalars(s, sub_in, sub["attrs"], {"id", "parent", "tags"} | set(KINDS), dropped)
+            if sub.get("id") and "id" in sub_fields:
+                si["id"] = sub["id"]
+            if sub.get("parent") in valid_parents and "parent" in sub_fields:
+                si["parent"] = sub["parent"]
+            if tag_in and sub["attrs"].get("tags"):
+                keys = set(s.fields(tag_in)) or {"key", "value"}
+                si["tags"] = [{k: v for k, v in t.items() if k in keys and v is not None} for t in sub["attrs"]["tags"]]
+            for kind in KINDS:
+                if kind in sub_fields:
+                    si[kind] = list(sub["policies"][kind])
+            ci["subCategories"].append(si)
+        cats.append(ci)
+    body["categories"] = cats
+    return body
+
+
+def valid_parent_ids(plan, dst):
+    """Lineage (category.parent / subCategory.parent) is carried only when the parent exists on the target, which
+    is checked against the framework the source was duplicated from (built-in ids are the same on every tenant)."""
+    wanted = {x for c in plan["desired"]["categories"]
+              for x in [c.get("parent")] + [s.get("parent") for s in c["subCategories"]] if x}
+    parent_fw = plan["desired"].get("parentFrameworkId")
+    accepts = dst.cat_in and ("parent" in dst.schema.fields(dst.cat_in) or "parent" in dst.schema.fields(dst.sub_in))
+    if not wanted or not accepts or not parent_fw:
+        return set()
+    q = "query MigratorLineage($id: ID!) { securityFramework(id: $id) { id categories { id subCategories { id } } } }"
+    try:
+        fw = dst.client.graphql(q, {"id": parent_fw}).get("securityFramework") or {}
+    except WizAPIError as exc:
+        dst.notes.append("lineage check failed (%s) - parent links not carried" % str(exc)[:120])
+        return set()
+    have = set()
+    for c in fw.get("categories") or []:
+        have.add(c["id"])
+        have.update(s["id"] for s in c.get("subCategories") or [])
+    return wanted & have
+
+
+def payload_selection(schema, mutation):
+    kind, tname, _ = base_type(mutation["type"])
+    for name, f in schema.fields(tname).items():
+        if base_type(f["type"])[0] == "OBJECT":
+            return "%s { id }" % name
+    return "__typename"
+
+
+def write_framework(plan, dst, dropped, dry_run):
+    s = dst.schema
+    valid = valid_parent_ids(plan, dst)
+    if plan["action"] == "CREATE":
+        m, arg = dst.create_m, Schema.arg(dst.create_m, "input")
+        variables = {"input": framework_input(plan, dst, dst.fw_in, valid, dropped)}
+        name = "createSecurityFramework"
+    else:
+        m = dst.update_m
+        arg = Schema.arg(m, "input")
+        if not arg:
+            raise WizAPIError("updateSecurityFramework is not visible in the target schema")
+        in_type = base_type(arg["type"])[1]
+        patch_f = s.field(in_type, "patch")
+        if not patch_f:
+            raise WizAPIError("unexpected shape for %s (no `patch` field) - update by hand or migrate under a new --target-name" % in_type)
+        patch = framework_input(plan, dst, base_type(patch_f["type"])[1], valid, dropped)
+        variables = {"input": {"id": plan["targetFrameworkId"], "patch": patch}}
+        name = "updateSecurityFramework"
+    q = "mutation Migrator_%s($input: %s) { %s(input: $input) { %s } }" % (name, render_type(arg["type"]), name, payload_selection(s, m))
+    if dry_run:
+        return None, variables
+    log.info("[%s] %s '%s' ...", dst.client.label, name, plan["targetName"])
+    data = dst.client.graphql(q, variables, mutation=True).get(name) or {}
+    fw_id = next((v["id"] for v in data.values() if isinstance(v, dict) and v.get("id")), None) or plan["targetFrameworkId"]
+    return fw_id, variables
+
+
+def compare(plan, actual, prune):
+    """Differences between the planned state and what the target actually holds."""
+    diffs = []
+    act_cats = {norm(c["name"]): c for c in actual["categories"]}
+    for c in plan["desired"]["categories"]:
+        if c.get("carried"):
+            continue
+        ac = act_cats.get(norm(c["attrs"].get("name")))
+        if not ac:
+            diffs.append({"type": "category-missing", "category": c["attrs"].get("name")})
+            continue
+        act_subs = {norm(s["title"]): s for s in ac.get("subCategories") or []}
+        for s in c["subCategories"]:
+            if s.get("carried"):
+                continue
+            a = act_subs.get(norm(s["attrs"].get("title")))
+            where = {"category": c["attrs"].get("name"), "subCategory": s["attrs"].get("title")}
+            if not a:
+                diffs.append(dict(where, type="subcategory-missing"))
+                continue
+            for kind in KINDS:
+                want, have = set(s["policies"][kind]), set(a["policies"][kind])
+                for pid in sorted(want - have):
+                    diffs.append(dict(where, type="mapping-missing", kind=kind, policyId=pid, subCategoryId=a["id"]))
+                for pid in sorted(have - want):
+                    diffs.append(dict(where, type="mapping-extra", kind=kind, policyId=pid, subCategoryId=a["id"]))
+    if prune:
+        wanted = {norm(c["attrs"].get("name")) for c in plan["desired"]["categories"]}
+        diffs.extend({"type": "category-extra", "category": c["name"]} for c in actual["categories"] if norm(c["name"]) not in wanted)
+    return diffs
+
+
+def reconcile_policy_side(plan, dst, actual, diffs, max_mutations):
+    """Close mapping differences by patching each Policy's securitySubCategories (merge, never overwrite)."""
+    fw_subs = {s["id"] for c in actual["categories"] for s in c.get("subCategories") or []}
+    changes = {}
+    for d in diffs:
+        if d["type"] not in ("mapping-missing", "mapping-extra") or not dst.can_patch(d["kind"]):
+            continue
+        entry = changes.setdefault((d["kind"], d["policyId"]), {"add": set(), "remove": set()})
+        entry["add" if d["type"] == "mapping-missing" else "remove"].add(d["subCategoryId"])
+    if len(changes) > max_mutations:
+        raise WizAPIError("%d Policy patches needed, above --max-policy-mutations %d - stopping" % (len(changes), max_mutations))
+    done, failed = 0, []
+    for (kind, pid), ch in sorted(changes.items()):
+        m = dst.schema.mutation(KINDS[kind]["mutation"])
+        arg = Schema.arg(m, "input")
+        try:
+            before = dst.policy_subcategories(kind, pid)
+            after = sorted((set(before) - (ch["remove"] & fw_subs)) | ch["add"])
+            if after == sorted(before):
+                continue
+            q = "mutation Migrator_%s($input: %s) { %s(input: $input) { %s } }" % (
+                KINDS[kind]["mutation"], render_type(arg["type"]), KINDS[kind]["mutation"], payload_selection(dst.schema, m))
+            dst.client.graphql(q, {"input": {"id": pid, "patch": {"securitySubCategories": after}}}, mutation=True)
+            done += 1
+        except WizAPIError as exc:
+            failed.append({"kind": kind, "policyId": pid, "error": str(exc)[:300]})
+            if isinstance(exc, WizPermissionError):
+                log.error("%s: permission denied patching %s - add the update scope for this Policy type", kind, pid)
+                break
+    return done, failed
+
+
+def do_apply(bundle, dst, opts, reviewed_plan=None):
+    plan, current = build_plan(bundle, dst, opts)
+    ident = plan["target"]
+    result = {"tool": USER_AGENT, "startedAt": utcnow_iso(), "plan": plan, "dryRun": bool(opts.get("dry_run")),
+              "status": "FAILED", "differences": [], "policyPatches": 0, "policyPatchFailures": [], "droppedAttributes": []}
+    if reviewed_plan is not None and reviewed_plan.get("fingerprint") != plan["fingerprint"]:
+        raise WizAPIError("the target or the bundle changed since the reviewed plan was produced (fingerprint %s vs %s). "
+                          "Re-run `plan` and review it again." % (reviewed_plan.get("fingerprint", "")[:16], plan["fingerprint"][:16]))
+    if plan["blockers"]:
+        raise WizAPIError("plan has blockers:\n  - " + "\n  - ".join(plan["blockers"]))
+    if plan["action"] == "UPDATE" and not opts.get("allow_update"):
+        raise WizAPIError("framework '%s' already exists on the target (%s). Re-run with --allow-update to change it, "
+                          "or pick another --target-name." % (plan["targetName"], plan["targetFrameworkId"]))
+    if not opts.get("dry_run"):
+        expect = opts.get("expect_target_tenant")
+        if not expect:
+            raise WizAPIError("apply needs --expect-target-tenant %s (the target tenant id, shown by `plan`) as a guard "
+                              "against swapped credentials" % ident.get("tenantId"))
+        if expect != ident.get("tenantId"):
+            raise WizAPIError("target credentials belong to tenant %s, not the expected %s - nothing was changed"
+                              % (ident.get("tenantId"), expect))
+        if current and opts.get("backup_path"):
+            backup = {"bundleVersion": BUNDLE_VERSION, "tool": USER_AGENT, "exportedAt": utcnow_iso(), "source": ident,
+                      "notes": ["pre-change backup of the target framework"]}
+            backup.update(current)
+            backup["counts"] = counts_of(backup)
+            backup["sha256"] = sha256_of({k: backup[k] for k in ("framework", "categories", "policies")})
+            write_json(opts["backup_path"], backup)
+            log.info("pre-change backup of the target framework written to %s", opts["backup_path"])
+
+    dropped = set()
+    fw_id, variables = write_framework(plan, dst, dropped, opts.get("dry_run"))
+    result["droppedAttributes"] = sorted(dropped)
+    result["frameworkMutationInput"] = variables
+    if opts.get("dry_run"):
+        result["status"] = "DRY_RUN"
+        return result
+    result["targetFrameworkId"] = fw_id
+    if not fw_id:
+        hits, _ = dst.find_framework(name=plan["targetName"])
+        fw_id = hits[0]["id"] if len(hits) == 1 else None
+        if not fw_id:
+            raise WizAPIError("framework mutation returned no id and the framework cannot be found by name")
+        result["targetFrameworkId"] = fw_id
+
+    diffs, reconciled = None, False
+    for attempt in range(4):
+        time.sleep(opts.get("settle_seconds", 3))
+        actual = dst.read_framework(fw_id)
+        diffs = compare(plan, actual, opts.get("prune"))
+        mapping = [d for d in diffs if d["type"].startswith("mapping-")]
+        if not mapping:
+            break
+        if attempt == 0 and all(plan["mappingModes"].get(d["kind"]) == "framework" for d in mapping):
+            continue        # the framework mutation carried the mappings: give the tenant one more read
+        if not reconciled:
+            log.info("%d mapping differences after the framework mutation - reconciling on the Policy side", len(mapping))
+            done, failed = reconcile_policy_side(plan, dst, actual, mapping, opts.get("max_policy_mutations", 2000))
+            result["policyPatches"] += done
+            result["policyPatchFailures"].extend(failed)
+            reconciled = True
+    result["differences"] = diffs
+    result["finishedAt"] = utcnow_iso()
+    result["mutations"] = dst.client.mutations_made
+    result["status"] = "DIFFERENCES" if diffs else "VERIFIED_WITH_GAPS" if plan["unresolved"] else "VERIFIED"
+    return result
+
+
+def do_verify(bundle, dst, opts):
+    plan, current = build_plan(bundle, dst, dict(opts, on_unresolved="skip", enabled="keep"))
+    if not current:
+        return plan, [{"type": "framework-missing", "name": plan["targetName"]}]
+    return plan, compare(plan, current, opts.get("prune"))
+
+
+def result_markdown(result):
+    plan, L = result["plan"], []
+    L.append("# Wiz framework migration result - %s" % plan["targetName"])
+    L.append("")
+    L.append("**%s** - %s on tenant `%s`, framework id `%s`, %s mutations, %d Policy patches."
+             % (result["status"], plan["action"], plan["target"].get("tenantId"), result.get("targetFrameworkId"),
+                result.get("mutations", 0), result["policyPatches"]))
+    L.append("")
+    if result["droppedAttributes"]:
+        L.append("Attributes the target schema does not accept (not carried): %s" % ", ".join("`%s`" % d for d in result["droppedAttributes"]))
+        L.append("")
+    if plan["unresolved"]:
+        L.append("%d Policies were not mapped because they do not resolve on the target (listed in the plan)." % len(plan["unresolved"]))
+        L.append("")
+    if result["differences"]:
+        L.append("| Difference | Category | Sub-category | Policy |")
+        L.append("|---|---|---|---|")
+        for d in result["differences"][:300]:
+            L.append("| %s | %s | %s | %s |" % (d["type"], d.get("category", ""), d.get("subCategory", ""),
+                                               ("%s %s" % (d.get("kind", ""), d.get("policyId", ""))).strip()))
+        L.append("")
+    for f in result["policyPatchFailures"]:
+        L.append("- patch failed: %s %s - %s" % (f["kind"], f["policyId"], f["error"]))
+    return "\n".join(L) + "\n"
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def make_client(side, args):
+    p = "WIZ_%s_" % side
+    cid, secret = os.environ.get(p + "CLIENT_ID"), os.environ.get(p + "CLIENT_SECRET")
+    if not cid or not secret:
+        raise WizAPIError("%sCLIENT_ID / %sCLIENT_SECRET are not set" % (p, p))
+    return WizClient("source" if side == "SRC" else "target", os.environ.get(p + "AUTH_URL") or DEFAULT_AUTH_URL,
+                     os.environ.get(p + "API_URL"), cid, secret, os.environ.get(p + "AUDIENCE") or "wiz-api",
+                     pause=float(os.environ.get("WIZ_REQUEST_PAUSE") or 0.15),
+                     mutation_pause=getattr(args, "mutation_pause", 0.5))
+
+
+def load_map(path):
+    if not path:
+        return {}
+    data = read_json(path)
+    bad = set(data) - set(KINDS)
+    if bad:
+        raise WizAPIError("--policy-map: unknown keys %s (expected %s)" % (sorted(bad), list(KINDS)))
+    return data
+
+
+def plan_options(args):
+    pm = {}
+    for item in getattr(args, "project_map", None) or []:
+        if "=" not in item:
+            raise WizAPIError("--project-map expects SRC_PROJECT_ID=DST_PROJECT_ID")
+        k, v = item.split("=", 1)
+        pm[k.strip()] = v.strip()
+    return {"target_name": args.target_name, "policy_map": load_map(args.policy_map), "project_map": pm,
+            "drop_project_scope": args.drop_project_scope, "prune": args.prune, "on_unresolved": args.on_unresolved,
+            "enabled": args.enabled, "same_tenant": args.same_tenant}
+
+
+def emit_summary(text, path):
+    if path:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    step = os.environ.get("GITHUB_STEP_SUMMARY")
+    if step:
+        with open(step, "a", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description="Move a custom Wiz compliance framework between tenants.")
+    p.add_argument("--version", action="version", version=VERSION)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def common(sp):
+        sp.add_argument("-v", "--verbose", action="store_true")
+        sp.add_argument("--page-size", type=int, default=500)
+
+    def source_sel(sp):
+        g = sp.add_mutually_exclusive_group(required=True)
+        g.add_argument("--framework-id", help="source framework id (from the console URL)")
+        g.add_argument("--framework-name", help="exact source framework name")
+
+    def target_opts(sp):
+        sp.add_argument("--target-name", help="name on the target (default: the source name)")
+        sp.add_argument("--policy-map", help="JSON {kind: {sourcePolicyId: targetPolicyId}} for manual decisions")
+        sp.add_argument("--project-map", action="append", metavar="SRC=DST", help="map a source Project id to a target Project id")
+        sp.add_argument("--drop-project-scope", action="store_true", help="create the framework tenant-wide")
+        sp.add_argument("--prune", action="store_true", help="remove target categories / sub-categories / mappings absent from the bundle")
+        sp.add_argument("--on-unresolved", choices=["fail", "skip"], default="fail")
+        sp.add_argument("--enabled", choices=["disabled", "enabled", "source", "keep"], default="disabled",
+                        help="framework state after apply (default: disabled, enable after review)")
+        sp.add_argument("--same-tenant", action="store_true", help="allow source tenant == target tenant (in-place restore)")
+
+    def apply_opts(sp):
+        sp.add_argument("--expect-target-tenant", help="target tenant id - required guard for a real apply")
+        sp.add_argument("--allow-update", action="store_true", help="allow changing a framework that already exists on the target")
+        sp.add_argument("--dry-run", action="store_true", help="build the mutation input, change nothing")
+        sp.add_argument("--backup", default="target-backup.json", help="where to save the target framework before an update")
+        sp.add_argument("--result", default="apply-result.json")
+        sp.add_argument("--summary", default="apply-summary.md")
+        sp.add_argument("--settle-seconds", type=float, default=3)
+        sp.add_argument("--mutation-pause", type=float, default=0.5)
+        sp.add_argument("--max-policy-mutations", type=int, default=2000)
+
+    s = sub.add_parser("list", help="list frameworks on one tenant")
+    common(s)
+    s.add_argument("--side", choices=["src", "dst"], default="src")
+    s.add_argument("--all", action="store_true", help="include built-in frameworks")
+
+    s = sub.add_parser("export", help="source tenant -> bundle")
+    common(s)
+    source_sel(s)
+    s.add_argument("-o", "--output", default="framework-bundle.json")
+
+    s = sub.add_parser("plan", help="bundle + target tenant -> plan (read-only)")
+    common(s)
+    s.add_argument("--bundle", required=True)
+    target_opts(s)
+    s.add_argument("-o", "--output", default="plan.json")
+    s.add_argument("--summary", default="plan.md")
+
+    s = sub.add_parser("apply", help="execute on the target, then verify")
+    common(s)
+    s.add_argument("--bundle", required=True)
+    s.add_argument("--plan", help="reviewed plan.json - apply refuses to run if the fingerprint no longer matches")
+    target_opts(s)
+    apply_opts(s)
+
+    s = sub.add_parser("verify", help="compare the target with the bundle (read-only)")
+    common(s)
+    s.add_argument("--bundle", required=True)
+    target_opts(s)
+    s.add_argument("-o", "--output", default="verify.json")
+
+    s = sub.add_parser("migrate", help="export -> plan -> apply -> verify in one run")
+    common(s)
+    source_sel(s)
+    target_opts(s)
+    apply_opts(s)
+    s.add_argument("--bundle-out", default="framework-bundle.json")
+    return p
+
+
+def run(args):
+    if args.cmd == "list":
+        t = Tenant(make_client("SRC" if args.side == "src" else "DST", args), args.page_size)
+        ident = t.client.identity()
+        print("tenant %s (dc %s) as '%s'" % (ident["tenantId"], ident["dc"], ident["serviceAccount"]))
+        for f in sorted(t.list_frameworks(), key=lambda x: x["name"].lower()):
+            if args.all or not f.get("builtin"):
+                print("%-40s %-9s %-8s %s" % (f["id"], "built-in" if f.get("builtin") else "custom",
+                                               "enabled" if f.get("enabled") else "disabled", f["name"]))
+        return 0
+
+    if args.cmd in ("export", "migrate"):
+        src = Tenant(make_client("SRC", args), args.page_size)
+        bundle = do_export(src, args.framework_id, args.framework_name)
+        out = args.output if args.cmd == "export" else args.bundle_out
+        write_json(out, bundle)
+        c = bundle["counts"]
+        log.info("exported '%s': %d categories, %d sub-categories, %d controls, %d cloud configuration rules, "
+                 "%d host configuration rules -> %s", bundle["framework"]["name"], c["categories"], c["subCategories"],
+                 c["controls"], c["cloudConfigurationRules"], c["hostConfigurationRules"], out)
+        if args.cmd == "export":
+            return 0
+    else:
+        bundle = read_json(args.bundle)
+
+    dst = Tenant(make_client("DST", args), args.page_size)
+    opts = plan_options(args)
+
+    if args.cmd == "plan":
+        plan, _ = build_plan(bundle, dst, opts)
+        write_json(args.output, plan)
+        emit_summary(plan_markdown(plan, bundle), args.summary)
+        log.info("plan: %s on tenant %s - %d blockers, %d unresolved, %d warnings -> %s / %s", plan["action"],
+                 plan["target"].get("tenantId"), len(plan["blockers"]), len(plan["unresolved"]), len(plan["warnings"]),
+                 args.output, args.summary)
+        for b in plan["blockers"]:
+            log.error("BLOCKER: %s", b)
+        return 2 if plan["blockers"] else 0
+
+    if args.cmd == "verify":
+        plan, diffs = do_verify(bundle, dst, opts)
+        write_json(args.output, {"verifiedAt": utcnow_iso(), "target": plan["target"], "targetName": plan["targetName"],
+                                 "unresolved": plan["unresolved"], "differences": diffs})
+        log.info("verify: %d differences, %d unresolved Policies -> %s", len(diffs), len(plan["unresolved"]), args.output)
+        return 2 if diffs or plan["unresolved"] else 0
+
+    # apply / migrate
+    opts.update({"expect_target_tenant": args.expect_target_tenant, "allow_update": args.allow_update,
+                 "dry_run": args.dry_run, "backup_path": args.backup, "settle_seconds": args.settle_seconds,
+                 "max_policy_mutations": args.max_policy_mutations})
+    reviewed = read_json(args.plan) if getattr(args, "plan", None) else None
+    result = do_apply(bundle, dst, opts, reviewed)
+    write_json(args.result, result)
+    emit_summary(plan_markdown(result["plan"], bundle) + "\n" + result_markdown(result), args.summary)
+    log.info("apply: %s (%d differences, %d Policy patches) -> %s", result["status"], len(result["differences"]),
+             result["policyPatches"], args.result)
+    return 0 if result["status"] in ("VERIFIED", "DRY_RUN") else 2
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    try:
+        return run(args)
+    except WizPermissionError as exc:
+        log.error("permission error: %s", exc)
+        log.error("check the service-account scopes listed at the top of this script")
+        return 1
+    except WizAPIError as exc:
+        log.error("%s", exc)
+        return 1
+    except (OSError, ValueError) as exc:
+        log.error("%s: %s", exc.__class__.__name__, exc)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
