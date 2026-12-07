@@ -75,7 +75,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("ERROR: the 'requests' package is required (pip install requests)\n")
     sys.exit(1)
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 BUNDLE_VERSION = 1
 USER_AGENT = "wiz-framework-migrator/%s" % VERSION
 DEFAULT_AUTH_URL = "https://auth.app.wiz.io/oauth/token"
@@ -267,10 +267,11 @@ class WizClient:
         attempt, refreshed = 0, False
         while True:
             attempt += 1
+            token = self.token          # first: fetching the token is also what derives self.api_url
             try:
                 resp = self.session.post(
                     self.api_url, json={"query": query, "variables": variables or {}},
-                    headers={"Authorization": "Bearer %s" % self.token, "Content-Type": "application/json"},
+                    headers={"Authorization": "Bearer %s" % token, "Content-Type": "application/json"},
                     timeout=self.timeout)
                 self.requests_made += 1
             except requests.RequestException as exc:
@@ -364,7 +365,9 @@ class WizClient:
 # --------------------------------------------------------------------------- #
 
 TYPE_REF = "kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } }"
-TYPE_QUERY = ("query MigratorType($n: String!) { __type(name: $n) { kind name "
+# The type name is inlined (%%s): the live API answers introspection without binding query variables
+# ("missing value for non-null variable"), field-verified 2026-12-07.
+TYPE_QUERY = ("query MigratorType { __type(name: \"%%s\") { kind name "
               "fields(includeDeprecated: true) { name args { name type { %s } } type { %s } } "
               "inputFields { name type { %s } } enumValues { name } } }" % (TYPE_REF, TYPE_REF, TYPE_REF))
 
@@ -409,7 +412,9 @@ class Schema:
             return None
         if name not in self._types:
             try:
-                self._types[name] = self.client.graphql(TYPE_QUERY, {"n": name}).get("__type")
+                if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+                    raise WizAPIError("unexpected type name %r" % name)
+                self._types[name] = self.client.graphql(TYPE_QUERY % name).get("__type")
             except WizAPIError as exc:
                 log.warning("[%s] introspection of %s failed: %s", self.client.label, name, str(exc)[:160])
                 self._types[name] = None
