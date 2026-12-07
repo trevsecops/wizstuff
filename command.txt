@@ -1,0 +1,4 @@
+python .\wiz_framework_migrator.py plan --bundle framework-bundle.json --enabled source
+$p = Get-Content .\plan.json -Raw | ConvertFrom-Json
+$p.unresolved | Group-Object kind, reason, builtin | Select-Object Count, Name
+$p.unresolved | Select-Object -First 12 kind, builtin, reason, name, detail | Format-List
