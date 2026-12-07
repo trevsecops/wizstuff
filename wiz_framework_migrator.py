@@ -81,7 +81,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("ERROR: the 'requests' package is required (pip install requests)\n")
     sys.exit(1)
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 BUNDLE_VERSION = 1
 USER_AGENT = "wiz-framework-migrator/%s" % VERSION
 DEFAULT_AUTH_URL = "https://auth.app.wiz.io/oauth/token"
@@ -800,6 +800,7 @@ def do_export(src, fw_id, name):
     bundle.update(body)
     bundle["schema"]["definitionScalars"] = fetch_definitions(src, bundle["policies"])
     bundle["schema"]["sourceFieldsNotRead"] = src.unread_fields
+    bundle["dependencies"] = fetch_dependencies(src, bundle["policies"])
     bundle["notes"] = list(src.notes)
     bundle["counts"] = counts_of(bundle)
     if bundle["counts"]["subCategories"] and not any(bundle["counts"][k] for k in KINDS):
@@ -1472,6 +1473,9 @@ CREATE = {"controls": "createControl", "cloudConfigurationRules": "createCloudCo
 NODE_TYPE = {"controls": "Control", "cloudConfigurationRules": "CloudConfigurationRule",
              "hostConfigurationRules": "HostConfigurationRule"}
 SKIP_CREATE_FIELDS = ("id", "securitySubCategories")       # mappings are written by the framework apply
+# read although no create input has that name: `targetNativeType` backs an empty `targetNativeTypes`
+EXTRA_SOURCE_FIELDS = {"cloudConfigurationRules": ("targetNativeType", "subjectEntityType", "matcherTypes")}
+CUSTOM_RULE_REF = re.compile(r"^Custom-Rule-\d+$")
 ACCOUNT_REF = re.compile(r"account|subscription", re.I)     # tenant-specific scope: never copied blindly
 PROJECT_REF = re.compile(r"project", re.I)
 
@@ -1492,8 +1496,10 @@ def alt_names(name):
     for suffix, endings in (("Ids", ("s", "")), ("IDs", ("s", "")), ("Id", ("",)), ("ID", ("",))):
         if name.endswith(suffix) and len(name) > len(suffix):
             stem = name[:-len(suffix)]
+            endings = tuple(dict.fromkeys(endings + ("s",)))
             out.extend(stem + e for e in endings)
-            # live finding 2026-12-07: input `projectId` is the object's `scopeProject`
+            # live findings 2026-12-07: input `projectId` is `scopeProject` on a rule / Control and `projects` on a
+            # Host Configuration Rule
             out.extend("scope" + stem[0].upper() + stem[1:] + e for e in endings)
     return out
 
@@ -1538,6 +1544,10 @@ def fetch_definitions(src, policies):
             continue
         scalars = set()
         sel = definition_selection(src, node_type_of(src, kind), in_type, scalars)
+        for extra in EXTRA_SOURCE_FIELDS.get(kind, ()):
+            f = src.schema.field(node_type_of(src, kind), extra)
+            if f and base_type(f["type"])[0] in ("SCALAR", "ENUM") and extra not in sel.split():
+                sel += " " + extra
         scalar_paths[kind] = sorted(scalars)
         read = set(re.findall(r"[A-Za-z_]\w*", sel))
         src.unread_fields[kind] = sorted(f for f in src.schema.fields(node_type_of(src, kind)) if f not in read)
@@ -1554,6 +1564,52 @@ def fetch_definitions(src, policies):
             if i % 100 == 0:
                 log.info("[%s]   %d / %d", src.client.label, i, len(todo))
     return scalar_paths
+
+
+def rule_refs_in(value):
+    if isinstance(value, dict):
+        return {r for v in value.values() for r in rule_refs_in(v)}
+    if isinstance(value, list):
+        return {r for v in value for r in rule_refs_in(v)}
+    return {value} if isinstance(value, str) and CUSTOM_RULE_REF.match(value) else set()
+
+
+def fetch_dependencies(src, policies):
+    """Custom rules that a mapped custom Control names in its query (Custom-Rule-<n>) without the framework mapping
+    them. They have to exist on the target before the Control can be created there."""
+    kind = "cloudConfigurationRules"
+    mapped = {p.get("shortId") for p in (policies.get(kind) or {}).values()}
+    wanted = {}
+    for c in (policies.get("controls") or {}).values():
+        for ref in rule_refs_in(c.get("definition") or {}):
+            if ref not in mapped:
+                wanted.setdefault(ref, []).append(c["name"])
+    if not wanted:
+        return {}
+    log.info("[%s] Control queries reference %d custom rule(s) outside the framework: %s", src.client.label,
+             len(wanted), ", ".join(sorted(wanted)))
+    index = src.policy_index(kind, {})["nodes"]
+    in_type, _ = create_input_of(src, kind)
+    scalars = set()
+    sel = definition_selection(src, node_type_of(src, kind), in_type, scalars) if in_type else ""
+    for extra in EXTRA_SOURCE_FIELDS.get(kind, ()):
+        f = src.schema.field(node_type_of(src, kind), extra)
+        if f and base_type(f["type"])[0] in ("SCALAR", "ENUM") and extra not in sel.split():
+            sel += " " + extra
+    out = {}
+    for ref, users in sorted(wanted.items()):
+        node = next((n for n in index.values() if n.get("shortId") == ref), None)
+        if not node:
+            src.notes.append("rule %s (named in the query of Control '%s') was not found on the source" % (ref, users[0]))
+            continue
+        dep = dict(node, requiredBy=sorted(users))
+        q = "query MigratorDef_%s($id: ID!) { %s(id: $id) { id %s } }" % (kind, KINDS[kind]["single"], sel)
+        got = src.client.query_pruning(q, {"id": node["id"]}).get(KINDS[kind]["single"]) if sel else None
+        if got:
+            got.pop("id", None)
+            dep["definition"] = got
+        out[node["id"]] = dep
+    return {kind: out}
 
 
 class CreateContext:
@@ -1631,6 +1687,9 @@ def convert_input(ctx, in_type, value, path="", top=True):
                 ids = [r["id"] for r in refs]
                 ctx.notes.append("%s%s carries ids copied from the source (%s)" % (
                     path, name, ", ".join(str(r.get("name") or r["id"]) for r in refs[:3])))
+            if not ilist and len(ids) > 1:
+                ctx.reasons.append("%s%s takes one value, the source has %d" % (path, name, len(ids)))
+                continue
             out[name] = ids if ilist else ids[0]
         elif ikind == "INPUT_OBJECT" and (path + src) not in ctx.scalar_paths:
             if ilist:
@@ -1648,9 +1707,6 @@ def convert_input(ctx, in_type, value, path="", top=True):
     return out
 
 
-CUSTOM_RULE_REF = re.compile(r"^Custom-Rule-\d+$")
-
-
 def rewrite_rule_refs(ctx, value, short_ids, resolution, dst):
     """A Control query can name a custom rule by its short id. Translate it to the target's short id for the same
     rule, or block the Control until that rule exists on the target."""
@@ -1662,8 +1718,8 @@ def rewrite_rule_refs(ctx, value, short_ids, resolution, dst):
         return value
     pid = short_ids.get(value)
     if not pid:
-        ctx.reasons.append("its query references custom rule %s, which is not mapped in this framework, so its "
-                           "counterpart on the target is unknown" % value)
+        ctx.reasons.append("its query references custom rule %s, which is neither mapped in this framework nor in the "
+                           "bundle's dependencies (export again with this version)" % value)
         return value
     tid = (resolution.get("cloudConfigurationRules", {}).get(pid) or {}).get("targetId")
     node = (dst._index.get("cloudConfigurationRules") or {"nodes": {}})["nodes"].get(tid) if tid else None
@@ -1689,8 +1745,20 @@ def build_rules_plan(bundle, dst, opts):
     # custom rules are referenced from Control queries by short id (Custom-Rule-<n>), which differs per tenant
     short_ids = {p["shortId"]: pid for pid, p in (bundle["policies"].get("cloudConfigurationRules") or {}).items()
                  if p.get("shortId") and p.get("builtin") is False}
-    for u in plan["unresolved"]:
-        kind, p = u["kind"], bundle["policies"][u["kind"]][u["sourceId"]]
+    deps = (bundle.get("dependencies") or {}).get("cloudConfigurationRules") or {}
+    resolution = {"cloudConfigurationRules": dict(plan["resolution"].get("cloudConfigurationRules") or {})}
+    candidates = [(u, bundle["policies"][u["kind"]][u["sourceId"]]) for u in plan["unresolved"]]
+    if deps:
+        index = dst.policy_index("cloudConfigurationRules", {pid: d["name"] for pid, d in deps.items()})
+        for pid, d in deps.items():
+            short_ids[d.get("shortId")] = pid
+            tid, how, warns = resolve_policy("cloudConfigurationRules", d, index, None)
+            resolution["cloudConfigurationRules"][pid] = {"targetId": tid, "how": how}
+            if not tid:
+                candidates.append(({"kind": "cloudConfigurationRules", "sourceId": pid, "name": d["name"], "reason": how,
+                                    "subCategories": ["(not mapped: needed by Control '%s')" % d["requiredBy"][0]]}, d))
+    for u, p in candidates:
+        kind = u["kind"]
         if u["reason"] != "missing" or p.get("builtin") is not False or kind not in kinds:
             rp["notFixable"].append({"kind": kind, "name": u["name"], "reason":
                                      "not selected (--kinds)" if kind not in kinds else
@@ -1706,9 +1774,17 @@ def build_rules_plan(bundle, dst, opts):
             item["reasons"].append("definition was not exported (see bundle notes)")
         else:
             ctx = CreateContext(dst, opts, [x for x in scalar_paths.get(kind) or []])
-            item["input"] = convert_input(ctx, in_type, p["definition"])
+            defn = dict(p["definition"])
+            if kind == "cloudConfigurationRules" and not defn.get("targetNativeTypes"):
+                if defn.get("targetNativeType"):
+                    defn["targetNativeTypes"] = [defn["targetNativeType"]]
+                    ctx.notes.append("targetNativeTypes taken from the singular targetNativeType")
+                elif defn.get("iacMatchers"):
+                    defn["targetNativeTypes"] = []      # IaC-only rule: no cloud Rego, no cloud target type
+                    ctx.notes.append("IaC-only rule (no Rego, no target type on the source): targetNativeTypes sent empty")
+            item["input"] = convert_input(ctx, in_type, defn)
             if kind == "controls":
-                item["input"] = rewrite_rule_refs(ctx, item["input"], short_ids, plan["resolution"], dst)
+                item["input"] = rewrite_rule_refs(ctx, item["input"], short_ids, resolution, dst)
             oval = ((item["input"].get("matchers") or {}).get("workloadScanner") or {}).get("ovalDefinition")
             if kind == "hostConfigurationRules" and oval and "directOVAL" in item["input"]:
                 del item["input"]["directOVAL"]         # deprecated twin of matchers.workloadScanner.ovalDefinition
@@ -1724,7 +1800,8 @@ def build_rules_plan(bundle, dst, opts):
         items = [i for i in rp["items"] if i["kind"] == kind]
         if items:
             in_type, _ = create_input_of(dst, kind)
-            seen = {k for i in items for k in (bundle["policies"][kind][i["sourceId"]].get("definition") or {})}
+            seen = {k for i in items for k in ((bundle["policies"][kind].get(i["sourceId"]) or deps.get(i["sourceId"])
+                                                or {}).get("definition") or {})}
             unsourced = sorted(f for f in dst.schema.fields(in_type or "") if f not in SKIP_CREATE_FIELDS
                                and not any(n in seen for n in alt_names(f)))
             rp["kinds"][kind] = {"create": sum(1 for i in items if i["status"] == "create"), "inputFieldsWithoutSource": unsourced,
