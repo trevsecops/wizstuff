@@ -54,7 +54,8 @@ Scopes, target : the same reads + create:security_frameworks update:security_fra
                  scope for that type (update:controls / update:cloud_configuration_rule /
                  update:host_configuration).
 Scopes, rules-apply (target): create:cloud_configuration_rule create:host_configuration create:controls,
-                 only for the Policy types that rules-plan says it will create.
+                 only for the Policy types that rules-plan says it will create; read:cloud_accounts when any
+                 custom rule is scoped to cloud accounts (they are matched on the target by cloud account id).
 
 Exit codes: 0 = done and verified; 2 = finished with unresolved Policies / differences;
 1 = fatal (auth, API, guard rail).
@@ -81,7 +82,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("ERROR: the 'requests' package is required (pip install requests)\n")
     sys.exit(1)
 
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 BUNDLE_VERSION = 1
 USER_AGENT = "wiz-framework-migrator/%s" % VERSION
 DEFAULT_AUTH_URL = "https://auth.app.wiz.io/oauth/token"
@@ -1525,7 +1526,7 @@ def definition_selection(tenant, obj_type, in_type, scalars, path="", depth=0):
                 if sub:
                     parts.append("%s { %s }" % (src, sub))
             elif "id" in s.fields(oname):
-                parts.append("%s { %s }" % (src, " ".join(["id"] + s.pick(oname, ["name", "slug"]))))
+                parts.append("%s { %s }" % (src, " ".join(["id"] + s.pick(oname, ["name", "slug", "externalId", "cloudProvider"]))))
     return " ".join(dict.fromkeys(parts))
 
 
@@ -1612,6 +1613,56 @@ def fetch_dependencies(src, policies):
     return {kind: out}
 
 
+def target_cloud_accounts(dst):
+    """Cloud accounts connected to the target tenant, indexed for matching a source account: by the cloud provider's
+    own account id (externalId: AWS account id, Azure subscription id, GCP project id) and by Wiz id."""
+    if getattr(dst, "_accounts", None) is not None:
+        return dst._accounts
+    s = dst.schema
+    root = s.root("cloudAccounts")
+    if not root and s.available:
+        dst._accounts = {"error": "the target schema has no cloudAccounts query"}
+        return dst._accounts
+    conn = base_type(root["type"])[1] if root else None
+    nf = s.field(conn, "nodes") if conn else None
+    ntype = base_type(nf["type"])[1] if nf else "CloudAccount"
+    sel = " ".join(["id"] + s.pick(ntype, ["name", "externalId", "cloudProvider"]))
+    q = "query MigratorAccounts($first: Int, $after: String) { cloudAccounts(first: $first, after: $after) { %s } }" \
+        % s.conn_selection(conn, sel)
+    try:
+        log.info("[%s] listing cloud accounts to match account-scoped rules...", dst.client.label)
+        nodes, _ = paginate(dst.client, q, {}, ["cloudAccounts"], min(dst.page_size, 500))
+    except WizAPIError as exc:
+        hint = " (the target service account needs read:cloud_accounts)" if isinstance(exc, WizPermissionError) else ""
+        dst._accounts = {"error": "cloud accounts could not be listed on the target%s: %s" % (hint, str(exc)[:160])}
+        return dst._accounts
+    by_ext = {}
+    for n in nodes:
+        if n.get("externalId"):
+            by_ext.setdefault(str(n["externalId"]).casefold(), []).append(n)
+    dst._accounts = {"byId": {n["id"]: n for n in nodes}, "byExternalId": by_ext, "count": len(nodes)}
+    return dst._accounts
+
+
+def match_cloud_account(dst, ref):
+    """-> (target account id | None, why not)"""
+    idx = target_cloud_accounts(dst)
+    if idx.get("error"):
+        return None, idx["error"]
+    label = "%s (%s)" % (ref.get("name") or ref["id"], ref.get("externalId") or "no external id in the bundle")
+    if ref.get("externalId"):
+        hits = idx["byExternalId"].get(str(ref["externalId"]).casefold()) or []
+        if len(hits) > 1 and ref.get("cloudProvider"):
+            hits = [h for h in hits if h.get("cloudProvider") == ref["cloudProvider"]] or hits
+        if len(hits) == 1:
+            return hits[0]["id"], None
+        if len(hits) > 1:
+            return None, "cloud account %s matches %d accounts on the target" % (label, len(hits))
+    elif ref["id"] in idx["byId"]:
+        return ref["id"], None
+    return None, "cloud account %s is not connected to the target tenant" % label
+
+
 class CreateContext:
     def __init__(self, dst, opts, scalar_paths):
         self.dst, self.opts, self.scalar_paths = dst, opts, set(scalar_paths or [])
@@ -1668,13 +1719,23 @@ def convert_input(ctx, in_type, value, path="", top=True):
             refs = None
         if refs is not None:                            # an object on the source, an id on the input
             if ACCOUNT_REF.search(name):
-                if ctx.opts.get("drop_account_scope"):
+                # Same cloud environment connected to both tenants: the account exists on the target, under the same
+                # cloud-provider account id but possibly another Wiz id. Match it there instead of assuming.
+                matched = [match_cloud_account(ctx.dst, r) for r in refs]
+                missing = [why for tid, why in matched if not tid]
+                if not missing:
+                    ids = [tid for tid, _ in matched]
+                    same = sum(1 for r, tid in zip(refs, ids) if r["id"] == tid)
+                    ctx.notes.append("cloud-account scope matched on the target by cloud account id (%d of %d keep the "
+                                     "same Wiz id)" % (same, len(ids)))
+                elif ctx.opts.get("drop_account_scope"):
                     ctx.notes.append("cloud-account scope dropped (%d accounts) - runs tenant-wide on the target" % len(refs))
+                    continue
                 else:
-                    ctx.reasons.append("scoped to %d cloud accounts (%s) whose ids exist only on the source - "
-                                       "--drop-account-scope creates it tenant-wide" % (len(refs), name))
-                continue
-            if PROJECT_REF.search(name):
+                    ctx.reasons.append("scoped to %d cloud accounts (%s), not all found on the target: %s - "
+                                       "--drop-account-scope creates it tenant-wide" % (len(refs), name, missing[0]))
+                    continue
+            elif PROJECT_REF.search(name):
                 ids = [ctx.project(r) for r in refs]
                 if None in ids:
                     if ctx.opts.get("drop_project_scope"):
@@ -1833,7 +1894,8 @@ def rules_plan_markdown(rp):
     reasons = {}
     for i in rp["items"]:
         for r in i["reasons"]:
-            reasons.setdefault((i["kind"], re.sub(r"\d+ cloud accounts", "N cloud accounts", r)), []).append(i)
+            reasons.setdefault((i["kind"], re.sub(r"\d+ cloud accounts", "N cloud accounts",
+                                                  re.sub(r"cloud account .*? is not connected", "an account is not connected", r))), []).append(i)
     if reasons:
         L += ["## Blocked", "", "| Policy type | Reason | Count | Example |", "|---|---|---|---|"]
         for (kind, r), items in sorted(reasons.items(), key=lambda kv: -len(kv[1])):
