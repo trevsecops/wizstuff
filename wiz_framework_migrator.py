@@ -22,6 +22,10 @@ Sub-commands
   apply     Execute the plan on the TARGET (create or update), then verify. --dry-run supported.
   verify    Re-read the TARGET and compare it with the bundle. Read-only.
   migrate   export -> plan -> apply -> verify in one run (both credential sets present).
+  rules-plan   bundle + TARGET -> which mapped CUSTOM Policies are missing there and the exact create input
+               for each (read-only).
+  rules-apply  Create those custom Policies on the TARGET (Cloud Configuration Rules, Host Configuration
+               Rules, Graph Controls). Then run apply / migrate with --allow-update to map them.
 
 The bundle is the hand-off artefact: export on a runner that only holds source credentials, review
 and commit the bundle and the plan, apply on a runner that only holds target credentials.
@@ -49,6 +53,8 @@ Scopes, target : the same reads + create:security_frameworks update:security_fra
                  Only when `plan` reports mapping mode "policy" for a Policy type, add the update
                  scope for that type (update:controls / update:cloud_configuration_rule /
                  update:host_configuration).
+Scopes, rules-apply (target): create:cloud_configuration_rule create:host_configuration create:controls,
+                 only for the Policy types that rules-plan says it will create.
 
 Exit codes: 0 = done and verified; 2 = finished with unresolved Policies / differences;
 1 = fatal (auth, API, guard rail).
@@ -75,7 +81,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("ERROR: the 'requests' package is required (pip install requests)\n")
     sys.exit(1)
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 BUNDLE_VERSION = 1
 USER_AGENT = "wiz-framework-migrator/%s" % VERSION
 DEFAULT_AUTH_URL = "https://auth.app.wiz.io/oauth/token"
@@ -791,6 +797,7 @@ def do_export(src, fw_id, name):
     bundle = {"bundleVersion": BUNDLE_VERSION, "tool": USER_AGENT, "exportedAt": utcnow_iso(),
               "source": src.client.identity()}
     bundle.update(body)
+    bundle["schema"]["definitionScalars"] = fetch_definitions(src, bundle["policies"])
     bundle["notes"] = list(src.notes)
     bundle["counts"] = counts_of(bundle)
     if bundle["counts"]["subCategories"] and not any(bundle["counts"][k] for k in KINDS):
@@ -1455,6 +1462,338 @@ def result_markdown(result):
 
 
 # --------------------------------------------------------------------------- #
+# Custom Policy migration (rules-plan / rules-apply)
+# --------------------------------------------------------------------------- #
+
+CREATE = {"controls": "createControl", "cloudConfigurationRules": "createCloudConfigurationRule",
+          "hostConfigurationRules": "createHostConfigurationRule"}
+NODE_TYPE = {"controls": "Control", "cloudConfigurationRules": "CloudConfigurationRule",
+             "hostConfigurationRules": "HostConfigurationRule"}
+SKIP_CREATE_FIELDS = ("id", "securitySubCategories")       # mappings are written by the framework apply
+ACCOUNT_REF = re.compile(r"account|subscription", re.I)     # tenant-specific scope: never copied blindly
+PROJECT_REF = re.compile(r"project", re.I)
+
+
+def node_type_of(tenant, kind):
+    f = tenant.schema.root(KINDS[kind]["single"])
+    return base_type(f["type"])[1] if f else NODE_TYPE[kind]
+
+
+def create_input_of(tenant, kind):
+    arg = Schema.arg(tenant.schema.mutation(CREATE[kind]), "input")
+    return (base_type(arg["type"])[1], arg) if arg else (None, None)
+
+
+def alt_names(name):
+    """Input field -> candidate object field names: scopeAccountIds -> scopeAccounts, targetPlatformId -> targetPlatform."""
+    out = [name]
+    for suffix, endings in (("Ids", ("s", "")), ("IDs", ("s", "")), ("Id", ("",)), ("ID", ("",))):
+        if name.endswith(suffix) and len(name) > len(suffix):
+            out.extend(name[:-len(suffix)] + e for e in endings)
+    return out
+
+
+def definition_selection(tenant, obj_type, in_type, scalars, path="", depth=0):
+    """Selection of everything on a Policy that its create input accepts, read from the live schema."""
+    s, parts = tenant.schema, []
+    ofields = s.fields(obj_type)
+    for name, inf in s.fields(in_type).items():
+        if name in SKIP_CREATE_FIELDS:
+            continue
+        src = next((n for n in alt_names(name) if n in ofields), None)
+        if not src or any(a["type"]["kind"] == "NON_NULL" for a in ofields[src].get("args") or []):
+            continue
+        okind, oname, _ = base_type(ofields[src]["type"])
+        ikind, iname, _ = base_type(inf["type"])
+        if okind in ("SCALAR", "ENUM"):
+            parts.append(src)
+            scalars.add(path + src)
+        elif okind == "OBJECT":
+            if ikind == "INPUT_OBJECT" and depth < 4:
+                sub = definition_selection(tenant, oname, iname, scalars, path + src + ".", depth + 1)
+                if sub:
+                    parts.append("%s { %s }" % (src, sub))
+            elif "id" in s.fields(oname):
+                parts.append("%s { %s }" % (src, " ".join(["id"] + s.pick(oname, ["name", "slug"]))))
+    return " ".join(dict.fromkeys(parts))
+
+
+def fetch_definitions(src, policies):
+    """Attach the full definition of every mapped CUSTOM Policy, so it can be re-created on another tenant."""
+    scalar_paths = {}
+    for kind in KINDS:
+        todo = [p for p in (policies.get(kind) or {}).values()
+                if p.get("builtin") is False and p.get("type") != "CLOUD_CONFIGURATION"]
+        in_type, _ = create_input_of(src, kind)
+        if not todo:
+            continue
+        if not in_type:
+            src.notes.append("%s: %s is not visible on the source schema - custom definitions not exported"
+                             % (kind, CREATE[kind]))
+            continue
+        scalars = set()
+        sel = definition_selection(src, node_type_of(src, kind), in_type, scalars)
+        scalar_paths[kind] = sorted(scalars)
+        single = KINDS[kind]["single"]
+        q = "query MigratorDef_%s($id: ID!) { %s(id: $id) { id %s } }" % (kind, single, sel)
+        log.info("[%s] reading %d custom %s definitions...", src.client.label, len(todo), kind)
+        for i, p in enumerate(todo, 1):
+            node = src.client.query_pruning(q, {"id": p["id"]}).get(single)
+            if node:
+                node.pop("id", None)
+                p["definition"] = node
+            else:
+                src.notes.append("%s %s ('%s'): definition could not be read" % (kind, p["id"], p["name"]))
+            if i % 100 == 0:
+                log.info("[%s]   %d / %d", src.client.label, i, len(todo))
+    return scalar_paths
+
+
+class CreateContext:
+    def __init__(self, dst, opts, scalar_paths):
+        self.dst, self.opts, self.scalar_paths = dst, opts, set(scalar_paths or [])
+        self.reasons, self.notes = [], []
+        self._projects = {}
+
+    def project(self, ref):
+        mapped = (self.opts.get("project_map") or {}).get(ref.get("id"))
+        if mapped:
+            return mapped
+        key = ref.get("id")
+        if key not in self._projects:
+            found = self.dst.find_project(ref)
+            self._projects[key] = found["id"] if found else None
+        return self._projects[key]
+
+
+def convert_input(ctx, in_type, value, path="", top=True):
+    """Build a create input for the TARGET schema from an exported definition. Unknown never becomes a guess:
+    anything required that cannot be filled, or any tenant-specific scope, is recorded in ctx.reasons."""
+    s, out = ctx.dst.schema, {}
+    for name, inf in s.fields(in_type).items():
+        ikind, iname, ilist = base_type(inf["type"])
+        required = inf["type"]["kind"] == "NON_NULL"
+        if name == "securitySubCategories":
+            if required:
+                out[name] = []
+            continue
+        if name == "id":
+            continue
+        src = next((n for n in alt_names(name) if n in value), None)
+        v = value.get(src) if src else None
+        if top and name == "enabled" and ctx.opts.get("rules_enabled") == "disabled":
+            v = False
+        if v is None or v == []:
+            if required and v == []:
+                out[name] = []
+            elif required:
+                ctx.reasons.append("required input field %s%s has no value on the source" % (path, name))
+            continue
+        if (path + src) in ctx.scalar_paths and ikind != "INPUT_OBJECT":
+            refs = None                                 # a plain scalar on the source (JSON included): copy as is
+        elif isinstance(v, dict) and "id" in v and ikind in ("SCALAR", "ENUM"):
+            refs = [v]
+        elif isinstance(v, list) and v and all(isinstance(x, dict) and "id" in x for x in v) and ikind in ("SCALAR", "ENUM"):
+            refs = v
+        else:
+            refs = None
+        if refs is not None:                            # an object on the source, an id on the input
+            if ACCOUNT_REF.search(name):
+                if ctx.opts.get("drop_account_scope"):
+                    ctx.notes.append("cloud-account scope dropped (%d accounts) - runs tenant-wide on the target" % len(refs))
+                else:
+                    ctx.reasons.append("scoped to %d cloud accounts (%s) whose ids exist only on the source - "
+                                       "--drop-account-scope creates it tenant-wide" % (len(refs), name))
+                continue
+            if PROJECT_REF.search(name):
+                ids = [ctx.project(r) for r in refs]
+                if None in ids:
+                    if ctx.opts.get("drop_project_scope"):
+                        ctx.notes.append("Project scope dropped")
+                    else:
+                        ctx.reasons.append("scoped to Project '%s' which has no match on the target (--project-map or "
+                                           "--drop-project-scope)" % (refs[ids.index(None)].get("name") or refs[ids.index(None)]["id"]))
+                    continue
+            else:
+                ids = [r["id"] for r in refs]
+                ctx.notes.append("%s%s carries ids copied from the source (%s)" % (
+                    path, name, ", ".join(str(r.get("name") or r["id"]) for r in refs[:3])))
+            out[name] = ids if ilist else ids[0]
+        elif ikind == "INPUT_OBJECT" and (path + src) not in ctx.scalar_paths:
+            if ilist:
+                out[name] = [convert_input(ctx, iname, x, path + src + ".", False) for x in v if isinstance(x, dict)]
+            elif isinstance(v, dict):
+                out[name] = convert_input(ctx, iname, v, path + src + ".", False)
+        else:
+            if ikind == "ENUM":
+                allowed = s.enum_values(iname)
+                bad = [x for x in (v if isinstance(v, list) else [v]) if allowed and x not in allowed]
+                if bad:
+                    ctx.reasons.append("%s%s=%s is not a valid value on the target" % (path, name, bad[0]))
+                    continue
+            out[name] = v
+    return out
+
+
+def build_rules_plan(bundle, dst, opts):
+    plan, _ = build_plan(bundle, dst, dict(opts, on_unresolved="skip"))
+    scalar_paths = (bundle.get("schema") or {}).get("definitionScalars")
+    if scalar_paths is None:
+        raise WizAPIError("this bundle was exported by an older version and carries no custom Policy definitions - "
+                          "run `export` again with this version")
+    rp = {"tool": USER_AGENT, "plannedAt": utcnow_iso(), "bundleSha256": bundle["sha256"], "source": bundle.get("source"),
+          "target": plan["target"], "items": [], "notFixable": [], "blockers": [], "kinds": {}}
+    kinds = opts.get("kinds") or list(KINDS)
+    for u in plan["unresolved"]:
+        kind, p = u["kind"], bundle["policies"][u["kind"]][u["sourceId"]]
+        if u["reason"] != "missing" or p.get("builtin") is not False or kind not in kinds:
+            rp["notFixable"].append({"kind": kind, "name": u["name"], "reason":
+                                     "not selected (--kinds)" if kind not in kinds else
+                                     u["reason"] if u["reason"] != "missing" else
+                                     "built-in Policy absent from the target - cannot be created, raise with Wiz"})
+            continue
+        in_type, arg = create_input_of(dst, kind)
+        item = {"kind": kind, "sourceId": p["id"], "name": p["name"], "status": "create", "reasons": [], "notes": [],
+                "mappedUnder": u["subCategories"]}
+        if not in_type:
+            item["reasons"].append("%s is not visible on the target schema" % CREATE[kind])
+        elif not p.get("definition"):
+            item["reasons"].append("definition was not exported (see bundle notes)")
+        else:
+            ctx = CreateContext(dst, opts, [x for x in scalar_paths.get(kind) or []])
+            item["input"] = convert_input(ctx, in_type, p["definition"])
+            item["reasons"], item["notes"] = ctx.reasons, sorted(set(ctx.notes))
+        if item["reasons"]:
+            item["status"] = "blocked"
+        rp["items"].append(item)
+    for kind in KINDS:
+        items = [i for i in rp["items"] if i["kind"] == kind]
+        if items:
+            in_type, _ = create_input_of(dst, kind)
+            seen = {k for i in items for k in (bundle["policies"][kind][i["sourceId"]].get("definition") or {})}
+            unsourced = sorted(f for f in dst.schema.fields(in_type or "") if f not in SKIP_CREATE_FIELDS
+                               and not any(n in seen for n in alt_names(f)))
+            rp["kinds"][kind] = {"create": sum(1 for i in items if i["status"] == "create"), "inputFieldsWithoutSource": unsourced,
+                                 "blocked": sum(1 for i in items if i["status"] == "blocked"),
+                                 "mutation": CREATE[kind], "inputType": in_type,
+                                 "inputFields": sorted(dst.schema.fields(in_type)) if in_type else []}
+    rp["fingerprint"] = sha256_of({"b": rp["bundleSha256"], "t": rp["target"].get("tenantId"),
+                                   "i": [(i["kind"], i["sourceId"], i["status"], i.get("input")) for i in rp["items"]]})
+    return rp
+
+
+def shorten(value, limit=110):
+    if isinstance(value, dict):
+        return {k: shorten(v, limit) for k, v in value.items()}
+    if isinstance(value, list):
+        return [shorten(v, limit) for v in value[:4]] + (["... %d more" % (len(value) - 4)] if len(value) > 4 else [])
+    if isinstance(value, str) and len(value) > limit:
+        return value[:limit].replace("\n", "\\n") + "... (%d chars)" % len(value)
+    return value
+
+
+def rules_plan_markdown(rp):
+    L = ["# Wiz custom Policy migration plan", "",
+         "Source tenant `%s`, target tenant `%s`." % ((rp.get("source") or {}).get("tenantId"), rp["target"].get("tenantId")), "",
+         "| Policy type | To create | Blocked | Mutation | Input type |", "|---|---|---|---|---|"]
+    for kind, k in rp["kinds"].items():
+        L.append("| %s | %d | %d | `%s` | `%s` |" % (KINDS[kind]["label"], k["create"], k["blocked"], k["mutation"], k["inputType"]))
+    L.append("")
+    reasons = {}
+    for i in rp["items"]:
+        for r in i["reasons"]:
+            reasons.setdefault((i["kind"], re.sub(r"\d+ cloud accounts", "N cloud accounts", r)), []).append(i["name"])
+    if reasons:
+        L += ["## Blocked", "", "| Policy type | Reason | Count | Example |", "|---|---|---|---|"]
+        for (kind, r), names in sorted(reasons.items(), key=lambda kv: -len(kv[1])):
+            L.append("| %s | %s | %d | %s |" % (KINDS[kind]["label"], r.replace("|", "/"), len(names), names[0].replace("|", "/")))
+        L.append("")
+    notes = {}
+    for i in rp["items"]:
+        for n in i["notes"]:
+            notes.setdefault(re.sub(r"\(.*\)", "", n).strip(), []).append(i["name"])
+    if notes:
+        L += ["## Notes", ""] + ["- %s: %d Policies (for example '%s')" % (n, len(v), v[0]) for n, v in notes.items()] + [""]
+    if rp["notFixable"]:
+        L += ["## Not handled by rules-apply (%d)" % len(rp["notFixable"]), ""]
+        L += ["- %s '%s': %s" % (KINDS[n["kind"]]["label"], n["name"], n["reason"]) for n in rp["notFixable"][:40]] + [""]
+    for kind, k in rp["kinds"].items():
+        sample = next((i for i in rp["items"] if i["kind"] == kind and i.get("input")), None)
+        L += ["## %s: input fields on the target" % KINDS[kind]["label"], "", ", ".join("`%s`" % f for f in k["inputFields"]), ""]
+        if k["inputFieldsWithoutSource"]:
+            L += ["Not carried, because no source rule has a value under that name: "
+                  + ", ".join("`%s`" % f for f in k["inputFieldsWithoutSource"]), ""]
+        if sample:
+            L += ["Sample input ('%s', long values shortened):" % sample["name"], "", "```json",
+                  json.dumps(shorten(sample["input"]), indent=2, ensure_ascii=False), "```", ""]
+    return "\n".join(L) + "\n"
+
+
+def do_rules_apply(bundle, dst, opts):
+    rp = build_rules_plan(bundle, dst, opts)
+    result = {"tool": USER_AGENT, "startedAt": utcnow_iso(), "target": rp["target"], "dryRun": bool(opts.get("dry_run")),
+              "created": [], "failed": [], "blocked": [i for i in rp["items"] if i["status"] == "blocked"],
+              "notFixable": rp["notFixable"], "status": "DRY_RUN"}
+    todo = [i for i in rp["items"] if i["status"] == "create"]
+    if opts.get("limit"):
+        todo = todo[:opts["limit"]]
+    result["planned"] = len(todo)
+    if opts.get("dry_run"):
+        result["sampleInputs"] = {i["kind"]: i["input"] for i in reversed(todo)}
+        return result, rp
+    expect = opts.get("expect_target_tenant")
+    if not expect:
+        raise WizAPIError("rules-apply needs --expect-target-tenant %s (the target tenant id) as a guard against "
+                          "swapped credentials" % rp["target"].get("tenantId"))
+    if expect != rp["target"].get("tenantId"):
+        raise WizAPIError("target credentials belong to tenant %s, not the expected %s - nothing was changed"
+                          % (rp["target"].get("tenantId"), expect))
+    streak = 0
+    for n, item in enumerate(todo, 1):
+        kind = item["kind"]
+        m = dst.schema.mutation(CREATE[kind])
+        _, arg = create_input_of(dst, kind)
+        q = "mutation Migrator_%s($input: %s) { %s(input: $input) { %s } }" % (
+            CREATE[kind], render_type(arg["type"]), CREATE[kind], payload_selection(dst.schema, m))
+        try:
+            data = dst.client.graphql(q, {"input": item["input"]}, mutation=True).get(CREATE[kind]) or {}
+            new_id = next((v["id"] for v in data.values() if isinstance(v, dict) and v.get("id")), None)
+            result["created"].append({"kind": kind, "sourceId": item["sourceId"], "name": item["name"], "targetId": new_id})
+            streak = 0
+        except WizAPIError as exc:
+            result["failed"].append({"kind": kind, "sourceId": item["sourceId"], "name": item["name"], "error": str(exc)[:600]})
+            log.error("create failed for %s '%s': %s", kind, item["name"], str(exc)[:300])
+            streak += 1
+            if isinstance(exc, WizPermissionError) or streak >= 3:
+                log.error("stopping: %s", "permission denied - the target service account lacks the create scope"
+                          if isinstance(exc, WizPermissionError) else "3 creations failed in a row")
+                break
+        if n % 25 == 0:
+            log.info("  %d / %d processed (%d created, %d failed)", n, len(todo), len(result["created"]), len(result["failed"]))
+    result["finishedAt"] = utcnow_iso()
+    done = len(result["created"])
+    result["status"] = ("CREATED" if done == len(todo) and not result["blocked"] else
+                        "CREATED_WITH_GAPS" if done == len(todo) else "PARTIAL" if done else "FAILED")
+    return result, rp
+
+
+def rules_result_markdown(result):
+    L = ["# Wiz custom Policy migration result", "",
+         "**%s** on tenant `%s`: %d created of %d planned, %d failed, %d blocked."
+         % (result["status"], result["target"].get("tenantId"), len(result["created"]), result.get("planned", 0),
+            len(result["failed"]), len(result["blocked"])), ""]
+    if result["failed"]:
+        L += ["| Failed | Name | Error |", "|---|---|---|"]
+        L += ["| %s | %s | %s |" % (KINDS[f["kind"]]["label"], f["name"].replace("|", "/"), f["error"].replace("|", "/").replace("\n", " "))
+              for f in result["failed"][:50]] + [""]
+    if result["blocked"]:
+        L += ["| Blocked | Name | Reason |", "|---|---|---|"]
+        L += ["| %s | %s | %s |" % (KINDS[b["kind"]]["label"], b["name"].replace("|", "/"), "; ".join(b["reasons"]).replace("|", "/"))
+              for b in result["blocked"][:100]] + [""]
+    return "\n".join(L) + "\n"
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
@@ -1626,6 +1965,33 @@ def build_parser():
     target_opts(s)
     s.add_argument("-o", "--output", default="verify.json")
 
+    def rules_opts(sp):
+        sp.add_argument("--rules-enabled", choices=["source", "disabled"], default="source",
+                        help="enabled state of the created Policies (default: same as on the source)")
+        sp.add_argument("--drop-account-scope", action="store_true",
+                        help="create account-scoped rules tenant-wide instead of blocking them")
+        sp.add_argument("--kinds", nargs="+", choices=list(KINDS), help="limit to these Policy types")
+
+    s = sub.add_parser("rules-plan", help="which mapped custom Policies are missing on the target (read-only)")
+    common(s)
+    s.add_argument("--bundle", required=True)
+    target_opts(s)
+    rules_opts(s)
+    s.add_argument("-o", "--output", default="rules-plan.json")
+    s.add_argument("--summary", default="rules-plan.md")
+
+    s = sub.add_parser("rules-apply", help="create the missing custom Policies on the target")
+    common(s)
+    s.add_argument("--bundle", required=True)
+    target_opts(s)
+    rules_opts(s)
+    s.add_argument("--expect-target-tenant", help="target tenant id - required guard for a real run")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--limit", type=int, help="create at most N Policies (use a small number for the first run)")
+    s.add_argument("--mutation-pause", type=float, default=0.5)
+    s.add_argument("--result", default="rules-result.json")
+    s.add_argument("--summary", default="rules-result.md")
+
     s = sub.add_parser("migrate", help="export -> plan -> apply -> verify in one run")
     common(s)
     source_sel(s)
@@ -1662,6 +2028,24 @@ def run(args):
 
     dst = Tenant(make_client("DST", args), args.page_size)
     opts = plan_options(args)
+
+    if args.cmd in ("rules-plan", "rules-apply"):
+        opts.update({"rules_enabled": args.rules_enabled, "drop_account_scope": args.drop_account_scope, "kinds": args.kinds})
+        if args.cmd == "rules-plan":
+            rp = build_rules_plan(bundle, dst, opts)
+            write_json(args.output, rp)
+            emit_summary(rules_plan_markdown(rp), args.summary)
+            for kind, k in rp["kinds"].items():
+                log.info("rules-plan: %s - %d to create, %d blocked", kind, k["create"], k["blocked"])
+            log.info("rules-plan: %d not handled -> %s / %s", len(rp["notFixable"]), args.output, args.summary)
+            return 2 if any(k["blocked"] for k in rp["kinds"].values()) else 0
+        opts.update({"expect_target_tenant": args.expect_target_tenant, "dry_run": args.dry_run, "limit": args.limit})
+        result, rp = do_rules_apply(bundle, dst, opts)
+        write_json(args.result, result)
+        emit_summary(rules_result_markdown(result), args.summary)
+        log.info("rules-apply: %s - %d created, %d failed, %d blocked -> %s", result["status"], len(result["created"]),
+                 len(result["failed"]), len(result["blocked"]), args.result)
+        return 0 if result["status"] in ("CREATED", "DRY_RUN") else 2
 
     if args.cmd == "plan":
         plan, _ = build_plan(bundle, dst, opts)
