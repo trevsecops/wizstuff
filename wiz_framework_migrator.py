@@ -81,7 +81,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("ERROR: the 'requests' package is required (pip install requests)\n")
     sys.exit(1)
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 BUNDLE_VERSION = 1
 USER_AGENT = "wiz-framework-migrator/%s" % VERSION
 DEFAULT_AUTH_URL = "https://auth.app.wiz.io/oauth/token"
@@ -510,6 +510,7 @@ class Tenant:
         self.schema = Schema(client)
         self.page_size = page_size
         self.notes = []
+        self.unread_fields = {}
         s = self.schema
         self.fw_type = "SecurityFramework"
         cat_f = s.field(self.fw_type, "categories")
@@ -798,6 +799,7 @@ def do_export(src, fw_id, name):
               "source": src.client.identity()}
     bundle.update(body)
     bundle["schema"]["definitionScalars"] = fetch_definitions(src, bundle["policies"])
+    bundle["schema"]["sourceFieldsNotRead"] = src.unread_fields
     bundle["notes"] = list(src.notes)
     bundle["counts"] = counts_of(bundle)
     if bundle["counts"]["subCategories"] and not any(bundle["counts"][k] for k in KINDS):
@@ -1489,7 +1491,10 @@ def alt_names(name):
     out = [name]
     for suffix, endings in (("Ids", ("s", "")), ("IDs", ("s", "")), ("Id", ("",)), ("ID", ("",))):
         if name.endswith(suffix) and len(name) > len(suffix):
-            out.extend(name[:-len(suffix)] + e for e in endings)
+            stem = name[:-len(suffix)]
+            out.extend(stem + e for e in endings)
+            # live finding 2026-12-07: input `projectId` is the object's `scopeProject`
+            out.extend("scope" + stem[0].upper() + stem[1:] + e for e in endings)
     return out
 
 
@@ -1534,6 +1539,8 @@ def fetch_definitions(src, policies):
         scalars = set()
         sel = definition_selection(src, node_type_of(src, kind), in_type, scalars)
         scalar_paths[kind] = sorted(scalars)
+        read = set(re.findall(r"[A-Za-z_]\w*", sel))
+        src.unread_fields[kind] = sorted(f for f in src.schema.fields(node_type_of(src, kind)) if f not in read)
         single = KINDS[kind]["single"]
         q = "query MigratorDef_%s($id: ID!) { %s(id: $id) { id %s } }" % (kind, single, sel)
         log.info("[%s] reading %d custom %s definitions...", src.client.label, len(todo), kind)
@@ -1586,6 +1593,12 @@ def convert_input(ctx, in_type, value, path="", top=True):
         if v is None or v == []:
             if required and v == []:
                 out[name] = []
+            elif required and PROJECT_REF.search(name) and (src or ctx.opts.get("assume_unscoped")):
+                out[name] = "*"                         # documented: "Use * for all Projects"
+                ctx.notes.append("%s%s set to * (all Projects)" % (path, name))
+            elif required and PROJECT_REF.search(name):
+                ctx.reasons.append("required input field %s%s: the source bundle has no Project scope field for this "
+                                   "Policy type, so whether it is scoped is unknown (--assume-unscoped sets *)" % (path, name))
             elif required:
                 ctx.reasons.append("required input field %s%s has no value on the source" % (path, name))
             continue
@@ -1635,6 +1648,34 @@ def convert_input(ctx, in_type, value, path="", top=True):
     return out
 
 
+CUSTOM_RULE_REF = re.compile(r"^Custom-Rule-\d+$")
+
+
+def rewrite_rule_refs(ctx, value, short_ids, resolution, dst):
+    """A Control query can name a custom rule by its short id. Translate it to the target's short id for the same
+    rule, or block the Control until that rule exists on the target."""
+    if isinstance(value, dict):
+        return {k: rewrite_rule_refs(ctx, v, short_ids, resolution, dst) for k, v in value.items()}
+    if isinstance(value, list):
+        return [rewrite_rule_refs(ctx, v, short_ids, resolution, dst) for v in value]
+    if not isinstance(value, str) or not (value in short_ids or CUSTOM_RULE_REF.match(value)):
+        return value
+    pid = short_ids.get(value)
+    if not pid:
+        ctx.reasons.append("its query references custom rule %s, which is not mapped in this framework, so its "
+                           "counterpart on the target is unknown" % value)
+        return value
+    tid = (resolution.get("cloudConfigurationRules", {}).get(pid) or {}).get("targetId")
+    node = (dst._index.get("cloudConfigurationRules") or {"nodes": {}})["nodes"].get(tid) if tid else None
+    if not node or not node.get("shortId"):
+        ctx.reasons.append("its query references custom rule %s, which does not exist on the target yet - create the "
+                           "rules first, then run rules-apply again for this Control" % value)
+        return value
+    if node["shortId"] != value:
+        ctx.notes.append("rule reference %s rewritten to %s" % (value, node["shortId"]))
+    return node["shortId"]
+
+
 def build_rules_plan(bundle, dst, opts):
     plan, _ = build_plan(bundle, dst, dict(opts, on_unresolved="skip"))
     scalar_paths = (bundle.get("schema") or {}).get("definitionScalars")
@@ -1642,8 +1683,12 @@ def build_rules_plan(bundle, dst, opts):
         raise WizAPIError("this bundle was exported by an older version and carries no custom Policy definitions - "
                           "run `export` again with this version")
     rp = {"tool": USER_AGENT, "plannedAt": utcnow_iso(), "bundleSha256": bundle["sha256"], "source": bundle.get("source"),
-          "target": plan["target"], "items": [], "notFixable": [], "blockers": [], "kinds": {}}
+          "target": plan["target"], "items": [], "notFixable": [], "blockers": [], "kinds": {},
+          "sourceFieldsNotRead": (bundle.get("schema") or {}).get("sourceFieldsNotRead") or {}}
     kinds = opts.get("kinds") or list(KINDS)
+    # custom rules are referenced from Control queries by short id (Custom-Rule-<n>), which differs per tenant
+    short_ids = {p["shortId"]: pid for pid, p in (bundle["policies"].get("cloudConfigurationRules") or {}).items()
+                 if p.get("shortId") and p.get("builtin") is False}
     for u in plan["unresolved"]:
         kind, p = u["kind"], bundle["policies"][u["kind"]][u["sourceId"]]
         if u["reason"] != "missing" or p.get("builtin") is not False or kind not in kinds:
@@ -1662,9 +1707,18 @@ def build_rules_plan(bundle, dst, opts):
         else:
             ctx = CreateContext(dst, opts, [x for x in scalar_paths.get(kind) or []])
             item["input"] = convert_input(ctx, in_type, p["definition"])
+            if kind == "controls":
+                item["input"] = rewrite_rule_refs(ctx, item["input"], short_ids, plan["resolution"], dst)
+            oval = ((item["input"].get("matchers") or {}).get("workloadScanner") or {}).get("ovalDefinition")
+            if kind == "hostConfigurationRules" and oval and "directOVAL" in item["input"]:
+                del item["input"]["directOVAL"]         # deprecated twin of matchers.workloadScanner.ovalDefinition
+                ctx.notes.append("directOVAL (deprecated) left out, the OVAL travels in matchers.workloadScanner")
             item["reasons"], item["notes"] = ctx.reasons, sorted(set(ctx.notes))
         if item["reasons"]:
             item["status"] = "blocked"
+            d = p.get("definition") or {}
+            item["has"] = sorted(k for k, v in d.items() if v not in (None, [], ""))
+            item["empty"] = sorted(k for k, v in d.items() if v in (None, [], ""))
         rp["items"].append(item)
     for kind in KINDS:
         items = [i for i in rp["items"] if i["kind"] == kind]
@@ -1702,12 +1756,17 @@ def rules_plan_markdown(rp):
     reasons = {}
     for i in rp["items"]:
         for r in i["reasons"]:
-            reasons.setdefault((i["kind"], re.sub(r"\d+ cloud accounts", "N cloud accounts", r)), []).append(i["name"])
+            reasons.setdefault((i["kind"], re.sub(r"\d+ cloud accounts", "N cloud accounts", r)), []).append(i)
     if reasons:
         L += ["## Blocked", "", "| Policy type | Reason | Count | Example |", "|---|---|---|---|"]
-        for (kind, r), names in sorted(reasons.items(), key=lambda kv: -len(kv[1])):
-            L.append("| %s | %s | %d | %s |" % (KINDS[kind]["label"], r.replace("|", "/"), len(names), names[0].replace("|", "/")))
+        for (kind, r), items in sorted(reasons.items(), key=lambda kv: -len(kv[1])):
+            L.append("| %s | %s | %d | %s |" % (KINDS[kind]["label"], r.replace("|", "/"), len(items), items[0]["name"].replace("|", "/")))
         L.append("")
+        for (kind, r), items in sorted(reasons.items(), key=lambda kv: -len(kv[1])):
+            if "has no value on the source" in r:
+                L += ["Example '%s' has values for: %s. Empty on the source: %s." % (
+                    items[0]["name"], ", ".join("`%s`" % f for f in items[0].get("has", [])) or "nothing",
+                    ", ".join("`%s`" % f for f in items[0].get("empty", [])) or "nothing"), ""]
     notes = {}
     for i in rp["items"]:
         for n in i["notes"]:
@@ -1720,6 +1779,8 @@ def rules_plan_markdown(rp):
     for kind, k in rp["kinds"].items():
         sample = next((i for i in rp["items"] if i["kind"] == kind and i.get("input")), None)
         L += ["## %s: input fields on the target" % KINDS[kind]["label"], "", ", ".join("`%s`" % f for f in k["inputFields"]), ""]
+        if rp["sourceFieldsNotRead"].get(kind):
+            L += ["Source fields that were not read: " + ", ".join("`%s`" % f for f in rp["sourceFieldsNotRead"][kind]), ""]
         if k["inputFieldsWithoutSource"]:
             L += ["Not carried, because no source rule has a value under that name: "
                   + ", ".join("`%s`" % f for f in k["inputFieldsWithoutSource"]), ""]
@@ -1971,6 +2032,8 @@ def build_parser():
         sp.add_argument("--drop-account-scope", action="store_true",
                         help="create account-scoped rules tenant-wide instead of blocking them")
         sp.add_argument("--kinds", nargs="+", choices=list(KINDS), help="limit to these Policy types")
+        sp.add_argument("--assume-unscoped", action="store_true",
+                        help="treat a Policy as tenant-wide when the bundle carries no Project scope field for it")
 
     s = sub.add_parser("rules-plan", help="which mapped custom Policies are missing on the target (read-only)")
     common(s)
@@ -2030,7 +2093,8 @@ def run(args):
     opts = plan_options(args)
 
     if args.cmd in ("rules-plan", "rules-apply"):
-        opts.update({"rules_enabled": args.rules_enabled, "drop_account_scope": args.drop_account_scope, "kinds": args.kinds})
+        opts.update({"rules_enabled": args.rules_enabled, "drop_account_scope": args.drop_account_scope, "kinds": args.kinds,
+                     "assume_unscoped": args.assume_unscoped})
         if args.cmd == "rules-plan":
             rp = build_rules_plan(bundle, dst, opts)
             write_json(args.output, rp)
