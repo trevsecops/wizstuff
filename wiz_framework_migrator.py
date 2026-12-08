@@ -82,7 +82,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("ERROR: the 'requests' package is required (pip install requests)\n")
     sys.exit(1)
 
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 BUNDLE_VERSION = 1
 USER_AGENT = "wiz-framework-migrator/%s" % VERSION
 DEFAULT_AUTH_URL = "https://auth.app.wiz.io/oauth/token"
@@ -1883,10 +1883,14 @@ def build_rules_plan(bundle, dst, opts):
             item["input"] = convert_input(ctx, in_type, defn)
             if kind == "controls":
                 item["input"] = rewrite_rule_refs(ctx, item["input"], short_ids, resolution, dst)
-            oval = ((item["input"].get("matchers") or {}).get("workloadScanner") or {}).get("ovalDefinition")
-            if kind == "hostConfigurationRules" and oval and "directOVAL" in item["input"]:
+            scanner = (item["input"].get("matchers") or {}).get("workloadScanner")
+            if kind == "hostConfigurationRules" and scanner and scanner.get("ovalDefinition") and "directOVAL" in item["input"]:
                 del item["input"]["directOVAL"]         # deprecated twin of matchers.workloadScanner.ovalDefinition
                 ctx.notes.append("directOVAL (deprecated) left out, the OVAL travels in matchers.workloadScanner")
+            if kind == "hostConfigurationRules" and scanner and "enabled" in item["input"]:
+                # live 2026-12-08: "Can't have both 'Enabled' and 'WorkloadScanner'" - the matcher carries the state
+                scanner["enabled"] = bool(item["input"].pop("enabled")) and scanner.get("enabled", True) is not False
+                ctx.notes.append("enabled state sent in matchers.workloadScanner.enabled (top-level enabled left out)")
             item["reasons"], item["notes"] = ctx.reasons, sorted(set(ctx.notes))
         if item["reasons"]:
             item["status"] = "blocked"
