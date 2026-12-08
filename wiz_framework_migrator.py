@@ -82,7 +82,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("ERROR: the 'requests' package is required (pip install requests)\n")
     sys.exit(1)
 
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 BUNDLE_VERSION = 1
 USER_AGENT = "wiz-framework-migrator/%s" % VERSION
 DEFAULT_AUTH_URL = "https://auth.app.wiz.io/oauth/token"
@@ -512,6 +512,7 @@ class Tenant:
         self.page_size = page_size
         self.notes = []
         self.unread_fields = {}
+        self.ref_types = {}
         s = self.schema
         self.fw_type = "SecurityFramework"
         cat_f = s.field(self.fw_type, "categories")
@@ -801,6 +802,7 @@ def do_export(src, fw_id, name):
     bundle.update(body)
     bundle["schema"]["definitionScalars"] = fetch_definitions(src, bundle["policies"])
     bundle["schema"]["sourceFieldsNotRead"] = src.unread_fields
+    bundle["schema"]["referenceTypes"] = src.ref_types
     bundle["dependencies"] = fetch_dependencies(src, bundle["policies"])
     bundle["notes"] = list(src.notes)
     bundle["counts"] = counts_of(bundle)
@@ -1526,7 +1528,9 @@ def definition_selection(tenant, obj_type, in_type, scalars, path="", depth=0):
                 if sub:
                     parts.append("%s { %s }" % (src, sub))
             elif "id" in s.fields(oname):
-                parts.append("%s { %s }" % (src, " ".join(["id"] + s.pick(oname, ["name", "slug", "externalId", "cloudProvider"]))))
+                picked = ["id"] + s.pick(oname, ["name", "slug", "externalId", "cloudProvider"])
+                parts.append("%s { %s }" % (src, " ".join(picked)))
+                tenant.ref_types[path + src] = {"type": oname, "read": picked, "fields": sorted(s.scalar_fields(oname))}
     return " ".join(dict.fromkeys(parts))
 
 
@@ -1636,31 +1640,66 @@ def target_cloud_accounts(dst):
         hint = " (the target service account needs read:cloud_accounts)" if isinstance(exc, WizPermissionError) else ""
         dst._accounts = {"error": "cloud accounts could not be listed on the target%s: %s" % (hint, str(exc)[:160])}
         return dst._accounts
-    by_ext = {}
+    by_ext, by_name = {}, {}
     for n in nodes:
         if n.get("externalId"):
-            by_ext.setdefault(str(n["externalId"]).casefold(), []).append(n)
-    dst._accounts = {"byId": {n["id"]: n for n in nodes}, "byExternalId": by_ext, "count": len(nodes)}
+            by_ext.setdefault(str(n["externalId"]).strip().casefold(), []).append(n)
+        if n.get("name"):
+            by_name.setdefault(norm(n["name"]), []).append(n)
+    dst._accounts = {"byId": {n["id"]: n for n in nodes}, "byExternalId": by_ext, "byName": by_name, "count": len(nodes),
+                     "nodeType": ntype, "read": sel.split(), "fields": sorted(s.scalar_fields(ntype)),
+                     "sample": [{k: n.get(k) for k in ("id", "name", "externalId", "cloudProvider")} for n in nodes[:3]]}
+    log.info("[%s] %d cloud accounts listed", dst.client.label, len(nodes))
     return dst._accounts
 
 
 def match_cloud_account(dst, ref):
-    """-> (target account id | None, why not)"""
+    """-> (target account id | None, why not). Order: same Wiz id, cloud-provider account id, unique name.
+    Every decision is kept on the tenant so rules-plan can report the whole check."""
+    memo = dst.__dict__.setdefault("_account_matches", {})
+    if ref["id"] in memo:
+        memo[ref["id"]]["rules"] += 1
+        return memo[ref["id"]]["targetId"], memo[ref["id"]]["why"]
     idx = target_cloud_accounts(dst)
-    if idx.get("error"):
-        return None, idx["error"]
+    tid, how, why = None, None, None
     label = "%s (%s)" % (ref.get("name") or ref["id"], ref.get("externalId") or "no external id in the bundle")
-    if ref.get("externalId"):
-        hits = idx["byExternalId"].get(str(ref["externalId"]).casefold()) or []
+    if idx.get("error"):
+        why = idx["error"]
+    elif ref["id"] in idx["byId"]:
+        tid, how = ref["id"], "same Wiz id"
+    else:
+        hits = idx["byExternalId"].get(str(ref.get("externalId") or "").strip().casefold()) or []
+        how = "cloud account id"
+        if not hits and ref.get("name"):
+            hits, how = idx["byName"].get(norm(ref["name"])) or [], "name"
         if len(hits) > 1 and ref.get("cloudProvider"):
             hits = [h for h in hits if h.get("cloudProvider") == ref["cloudProvider"]] or hits
         if len(hits) == 1:
-            return hits[0]["id"], None
-        if len(hits) > 1:
-            return None, "cloud account %s matches %d accounts on the target" % (label, len(hits))
-    elif ref["id"] in idx["byId"]:
-        return ref["id"], None
-    return None, "cloud account %s is not connected to the target tenant" % label
+            tid = hits[0]["id"]
+        elif len(hits) > 1:
+            why = "cloud account %s matches %d accounts on the target (by %s)" % (label, len(hits), how)
+        else:
+            why = "cloud account %s is not connected to the target tenant" % label
+    memo[ref["id"]] = {"source": {k: ref.get(k) for k in ("id", "name", "externalId", "cloudProvider")},
+                       "sourceKeys": sorted(ref), "targetId": tid, "how": how if tid else None, "why": why, "rules": 1}
+    return tid, why
+
+
+def account_check_report(bundle, dst):
+    memo = getattr(dst, "_account_matches", None)
+    if not memo:
+        return None
+    idx = target_cloud_accounts(dst)
+    how = {}
+    for m in memo.values():
+        how[m["how"] or "not found"] = how.get(m["how"] or "not found", 0) + 1
+    src_type = next((v for k, v in ((bundle.get("schema") or {}).get("referenceTypes") or {}).items()
+                     if ACCOUNT_REF.search(k)), None)
+    return {"distinctSourceAccounts": len(memo), "byOutcome": how, "targetError": idx.get("error"),
+            "targetAccountsListed": idx.get("count"), "targetType": idx.get("nodeType"), "targetFieldsRead": idx.get("read"),
+            "targetTypeFields": idx.get("fields"), "targetSample": idx.get("sample"), "sourceType": src_type,
+            "notFound": sorted(({"account": m["source"], "keysInBundle": m["sourceKeys"], "rules": m["rules"], "why": m["why"]}
+                                for m in memo.values() if not m["targetId"]), key=lambda x: -x["rules"])}
 
 
 class CreateContext:
@@ -1725,9 +1764,7 @@ def convert_input(ctx, in_type, value, path="", top=True):
                 missing = [why for tid, why in matched if not tid]
                 if not missing:
                     ids = [tid for tid, _ in matched]
-                    same = sum(1 for r, tid in zip(refs, ids) if r["id"] == tid)
-                    ctx.notes.append("cloud-account scope matched on the target by cloud account id (%d of %d keep the "
-                                     "same Wiz id)" % (same, len(ids)))
+                    ctx.notes.append("cloud-account scope carried: every scoped account was found on the target")
                 elif ctx.opts.get("drop_account_scope"):
                     ctx.notes.append("cloud-account scope dropped (%d accounts) - runs tenant-wide on the target" % len(refs))
                     continue
@@ -1869,6 +1906,7 @@ def build_rules_plan(bundle, dst, opts):
                                  "blocked": sum(1 for i in items if i["status"] == "blocked"),
                                  "mutation": CREATE[kind], "inputType": in_type,
                                  "inputFields": sorted(dst.schema.fields(in_type)) if in_type else []}
+    rp["accountCheck"] = account_check_report(bundle, dst)
     rp["fingerprint"] = sha256_of({"b": rp["bundleSha256"], "t": rp["target"].get("tenantId"),
                                    "i": [(i["kind"], i["sourceId"], i["status"], i.get("input")) for i in rp["items"]]})
     return rp
@@ -1906,6 +1944,29 @@ def rules_plan_markdown(rp):
                 L += ["Example '%s' has values for: %s. Empty on the source: %s." % (
                     items[0]["name"], ", ".join("`%s`" % f for f in items[0].get("has", [])) or "nothing",
                     ", ".join("`%s`" % f for f in items[0].get("empty", [])) or "nothing"), ""]
+    ac = rp.get("accountCheck")
+    if ac:
+        L += ["## Cloud account check (account-scoped rules)", ""]
+        if ac["targetError"]:
+            L += ["**The target's cloud accounts could not be listed:** %s" % ac["targetError"], ""]
+        L += ["- Distinct cloud accounts referenced by the source rules: %d" % ac["distinctSourceAccounts"],
+              "- Outcome: %s" % ", ".join("%d %s" % (n, k) for k, n in sorted(ac["byOutcome"].items())),
+              "- Cloud accounts listed on the target: %s (type `%s`, fields read: %s)" % (
+                  ac["targetAccountsListed"], ac["targetType"], ", ".join(ac["targetFieldsRead"] or [])),
+              "- Sample target accounts: %s" % "; ".join("%s = %s [%s]" % (x.get("name"), x.get("externalId"), x.get("cloudProvider"))
+                                                          for x in ac["targetSample"] or []),
+              "- Source account type `%s`, fields read: %s" % ((ac["sourceType"] or {}).get("type"),
+                                                               ", ".join((ac["sourceType"] or {}).get("read") or [])), ""]
+        if ac["notFound"]:
+            L += ["| Not found on the target: name | Cloud account id | Provider | Source Wiz id | Rules affected |", "|---|---|---|---|---|"]
+            for x in ac["notFound"][:25]:
+                a = x["account"]
+                L.append("| %s | %s | %s | %s | %d |" % (a.get("name"), a.get("externalId"), a.get("cloudProvider"), a.get("id"), x["rules"]))
+            if len(ac["notFound"]) > 25:
+                L.append("| ... %d more in rules-plan.json | | | | |" % (len(ac["notFound"]) - 25))
+            L += ["", "Keys the bundle holds for a source account: %s" % ", ".join("`%s`" % k for k in ac["notFound"][0]["keysInBundle"]),
+                  "All scalar fields of the source account type: %s" % ", ".join("`%s`" % f for f in (ac["sourceType"] or {}).get("fields") or []),
+                  "All scalar fields of the target account type: %s" % ", ".join("`%s`" % f for f in ac["targetTypeFields"] or []), ""]
     notes = {}
     for i in rp["items"]:
         for n in i["notes"]:
@@ -2240,6 +2301,14 @@ def run(args):
             emit_summary(rules_plan_markdown(rp), args.summary)
             for kind, k in rp["kinds"].items():
                 log.info("rules-plan: %s - %d to create, %d blocked", kind, k["create"], k["blocked"])
+            ac = rp.get("accountCheck")
+            if ac:
+                log.info("account check: %d distinct source accounts -> %s; target lists %s cloud accounts%s",
+                         ac["distinctSourceAccounts"], ", ".join("%d %s" % (n, k) for k, n in sorted(ac["byOutcome"].items())),
+                         ac["targetAccountsListed"], " (ERROR: %s)" % ac["targetError"] if ac["targetError"] else "")
+                for x in ac["notFound"][:10]:
+                    log.info("  not found on target: %s | %s | %s | affects %d rules", x["account"].get("name"),
+                             x["account"].get("externalId"), x["account"].get("cloudProvider"), x["rules"])
             log.info("rules-plan: %d not handled -> %s / %s", len(rp["notFixable"]), args.output, args.summary)
             return 2 if any(k["blocked"] for k in rp["kinds"].values()) else 0
         opts.update({"expect_target_tenant": args.expect_target_tenant, "dry_run": args.dry_run, "limit": args.limit})
