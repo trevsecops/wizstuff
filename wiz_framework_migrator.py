@@ -82,7 +82,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("ERROR: the 'requests' package is required (pip install requests)\n")
     sys.exit(1)
 
-VERSION = "1.2.5"
+VERSION = "1.2.6"
 BUNDLE_VERSION = 1
 USER_AGENT = "wiz-framework-migrator/%s" % VERSION
 DEFAULT_AUTH_URL = "https://auth.app.wiz.io/oauth/token"
@@ -766,12 +766,26 @@ class Tenant:
         return "policy" if self.can_patch(kind) else "none"
 
     def can_patch(self, kind):
-        s = self.schema
-        arg = Schema.arg(s.mutation(KINDS[kind]["mutation"]), "input")
-        if not arg:
-            return False
-        patch = s.field(base_type(arg["type"])[1], "patch")
-        return bool(patch and "securitySubCategories" in s.fields(base_type(patch["type"])[1]))
+        return self.patch_shape(kind) is not None
+
+    def patch_shape(self, kind):
+        """Where a Policy update takes securitySubCategories: "" = directly on the input, a field name = inside
+        that nested object (`patch`, `override`, ...), None = not possible."""
+        arg = Schema.arg(self.schema.mutation(KINDS[kind]["mutation"]), "input")
+        return update_container(self.schema, base_type(arg["type"])[1], ("securitySubCategories",)) if arg else None
+
+
+def update_container(schema, in_type, needles):
+    """Update inputs differ by tenant version: the changeable fields sit either directly on the input (next to `id`)
+    or inside one nested input object. -> "" (flat) | nested field name | None when no `needles` field is found."""
+    fields = schema.fields(in_type)
+    if any(n in fields for n in needles):
+        return ""
+    for name, f in fields.items():
+        kind, tname, _ = base_type(f["type"])
+        if kind == "INPUT_OBJECT" and any(n in schema.fields(tname) for n in needles):
+            return name
+    return None
 
 
 def is_builtin(kind, node):
@@ -1240,7 +1254,10 @@ def framework_input(plan, dst, input_type, valid_parents, dropped):
                     si[kind] = list(sub["policies"][kind])
             ci["subCategories"].append(si)
         cats.append(ci)
-    body["categories"] = cats
+    if "categories" in fields or not fields:
+        body["categories"] = cats
+    else:
+        dropped.add("%s.categories (this input cannot change the structure: mappings are written on each Policy instead)" % input_type)
     return body
 
 
@@ -1287,11 +1304,19 @@ def write_framework(plan, dst, dropped, dry_run):
         if not arg:
             raise WizAPIError("updateSecurityFramework is not visible in the target schema")
         in_type = base_type(arg["type"])[1]
-        patch_f = s.field(in_type, "patch")
-        if not patch_f:
-            raise WizAPIError("unexpected shape for %s (no `patch` field) - update by hand or migrate under a new --target-name" % in_type)
-        patch = framework_input(plan, dst, base_type(patch_f["type"])[1], valid, dropped)
-        variables = {"input": {"id": plan["targetFrameworkId"], "patch": patch}}
+        fields = s.fields(in_type)
+        where = update_container(s, in_type, ("categories",))
+        if where is None:
+            where = update_container(s, in_type, ("name", "description", "enabled"))
+        described = ", ".join("%s: %s" % (n, render_type(f["type"])) for n, f in sorted(fields.items()))
+        if where is None:
+            raise WizAPIError("cannot build %s: no field carries the framework's name or categories. Its fields are: %s"
+                              % (in_type, described))
+        body_type = in_type if where == "" else base_type(fields[where]["type"])[1]
+        log.info("[%s] %s { %s } - framework fields go %s", dst.client.label, in_type, described,
+                 "directly on the input" if where == "" else "in `%s` (%s: %s)" % (where, body_type, ", ".join(sorted(s.fields(body_type)))))
+        body = framework_input(plan, dst, body_type, valid, dropped)
+        variables = {"input": dict(body, id=plan["targetFrameworkId"]) if where == "" else {"id": plan["targetFrameworkId"], where: body}}
         name = "updateSecurityFramework"
     q = "mutation Migrator_%s($input: %s) { %s(input: $input) { %s } }" % (name, render_type(arg["type"]), name, payload_selection(s, m))
     if dry_run:
@@ -1356,7 +1381,9 @@ def reconcile_policy_side(plan, dst, actual, diffs, max_mutations):
                 continue
             q = "mutation Migrator_%s($input: %s) { %s(input: $input) { %s } }" % (
                 KINDS[kind]["mutation"], render_type(arg["type"]), KINDS[kind]["mutation"], payload_selection(dst.schema, m))
-            dst.client.graphql(q, {"input": {"id": pid, "patch": {"securitySubCategories": after}}}, mutation=True)
+            where = dst.patch_shape(kind)
+            change = {"securitySubCategories": after}
+            dst.client.graphql(q, {"input": dict(change, id=pid) if where == "" else {"id": pid, where: change}}, mutation=True)
             done += 1
         except WizAPIError as exc:
             failed.append({"kind": kind, "policyId": pid, "error": str(exc)[:300]})
