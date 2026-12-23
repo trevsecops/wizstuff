@@ -1,0 +1,19 @@
+Create a left-to-right architecture flowchart titled "Wiz key rotation without pipeline downtime".
+
+Use four swimlane containers, in this order from left to right:
+1. "Rotation job" containing one box: "Automated rotation job (runs every 90 days)".
+2. "Wiz" containing two boxes: "Service account Key A (in use)" and "Service account Key B (spare)".
+3. "Vault (Idira PAM)" containing one box: "Vault entry: wiz-scan-key (holds the active key)". Below it add a box "AWS Secrets Manager (optional copy)".
+4. "CI/CD pipelines" containing one box: "Pipelines (read the vault entry on every run)".
+
+Draw these arrows with these exact labels:
+- From the rotation job to Key B: "1. Rotate the spare key and test it"
+- From the rotation job to the vault entry: "2. Replace the contents with Key B (entry name stays the same)"
+- From the vault entry to AWS Secrets Manager, dashed: "Optional copy"
+- From Pipelines to the vault entry: "3. Read wiz-scan-key at the start of each run"
+- From Pipelines to the Wiz container: "4. Log in to Wiz and run scans"
+- From the rotation job to Key A: "5. Two days later: confirm nothing uses Key A, then rotate it. Key A becomes the spare"
+
+Add a note at the bottom: "Pipelines always point at the same vault entry. Only its contents change, so a rotation needs no pipeline change."
+
+Color Key A and the vault entry green, Key B gray with a dashed border, the rotation job blue. Keep it simple with no other shapes.
